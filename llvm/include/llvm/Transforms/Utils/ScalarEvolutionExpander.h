@@ -222,18 +222,22 @@ public:
   const SmallVectorImpl<WeakVH> &getInsertedIVs() const { return InsertedIVs; }
 
   /// Return a vector containing all instructions inserted during expansion.
-  SmallVector<Instruction *, 32> getAllInsertedInstructions() const {
+  /// With \p IncludeReused, also return the existing IV phis and increments
+  /// that the expansions reused, as well as the ones they inserted and later
+  /// reused.
+  SmallVector<Instruction *, 32>
+  getAllInsertedInstructions(bool IncludeReused = false) const {
     SmallVector<Instruction *, 32> Result;
     for (const auto &VH : InsertedValues) {
       Value *V = VH;
-      if (ReusedValues.contains(V))
+      if (!IncludeReused && ReusedValues.contains(V))
         continue;
       if (auto *Inst = dyn_cast<Instruction>(V))
         Result.push_back(Inst);
     }
     for (const auto &VH : InsertedPostIncValues) {
       Value *V = VH;
-      if (ReusedValues.contains(V))
+      if (!IncludeReused && ReusedValues.contains(V))
         continue;
       if (auto *Inst = dyn_cast<Instruction>(V))
         Result.push_back(Inst);

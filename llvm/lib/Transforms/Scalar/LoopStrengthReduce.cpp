@@ -2130,6 +2130,8 @@ class LSRInstance {
   const TargetTransformInfo &TTI;
   Loop *const L;
   MemorySSAUpdater *MSSAU;
+  /// Whether the loop pass manager requires the loops to stay in LCSSA form.
+  bool PreserveLCSSA;
   TTI::AddressingModeKind AMK;
   mutable SCEVExpander Rewriter;
   bool Changed = false;
@@ -2270,6 +2272,7 @@ class LSRInstance {
   Value *Expand(const LSRUse &LU, const LSRFixup &LF, const Formula &F,
                 BasicBlock::iterator IP,
                 SmallVectorImpl<WeakTrackingVH> &DeadInsts) const;
+  void collectLoopValuesUsedOutside(Value *V, BasicBlock *BB);
   void RewriteForPHI(PHINode *PN, const LSRUse &LU, const LSRFixup &LF,
                      const Formula &F,
                      SmallVectorImpl<WeakTrackingVH> &DeadInsts);
@@ -2280,7 +2283,8 @@ class LSRInstance {
 public:
   LSRInstance(Loop *L, IVUsers &IU, ScalarEvolution &SE, DominatorTree &DT,
               LoopInfo &LI, const TargetTransformInfo &TTI, AssumptionCache &AC,
-              TargetLibraryInfo &TLI, MemorySSAUpdater *MSSAU);
+              TargetLibraryInfo &TLI, MemorySSAUpdater *MSSAU,
+              bool PreserveLCSSA);
 
   bool getChanged() const { return Changed; }
   const SmallVectorImpl<WeakVH> &getScalarEvolutionIVs() const {
@@ -5834,6 +5838,31 @@ Value *LSRInstance::Expand(const LSRUse &LU, const LSRFixup &LF,
   return FullV;
 }
 
+/// Records in InsertedNonLCSSAInsts the instructions of the loop that are used
+/// by V, an expansion placed in BB, which is outside the loop.
+void LSRInstance::collectLoopValuesUsedOutside(Value *V, BasicBlock *BB) {
+  SmallVector<Instruction *, 4> Worklist;
+  SmallPtrSet<Instruction *, 4> Visited;
+  if (auto *I = dyn_cast<Instruction>(V))
+    Worklist.push_back(I);
+  while (!Worklist.empty()) {
+    Instruction *I = Worklist.pop_back_val();
+    if (!Visited.insert(I).second)
+      continue;
+    // The value may come from an enclosing loop that BB is also outside of.
+    if (Loop *IL = LI.getLoopFor(I->getParent()); IL && !IL->contains(BB)) {
+      InsertedNonLCSSAInsts.insert(I);
+      continue;
+    }
+    // Only look through the instructions of the expansion itself.
+    if (I->getParent() != BB || isa<PHINode>(I))
+      continue;
+    for (Value *Op : I->operands())
+      if (auto *OpI = dyn_cast<Instruction>(Op))
+        Worklist.push_back(OpI);
+  }
+}
+
 /// Helper for Rewrite. PHI nodes are special because the use of their operands
 /// effectively happens in their predecessor blocks, so the expression may need
 /// to be expanded in multiple places.
@@ -5881,6 +5910,22 @@ void LSRInstance::RewriteForPHI(PHINode *PN, const LSRUse &LU,
             if (L->contains(BB) && !L->contains(PN))
               NewBB->moveBefore(PN->getParent());
 
+            // The split blocks are outside the loop, so the values from it (or
+            // from an enclosing loop the split blocks are also outside of)
+            // that flow through them into the phis of Parent need LCSSA phis.
+            if (PreserveLCSSA)
+              for (PHINode &OtherPN : Parent->phis())
+                for (unsigned Idx = 0; Idx < OtherPN.getNumIncomingValues();
+                     ++Idx) {
+                  auto *I =
+                      dyn_cast<Instruction>(OtherPN.getIncomingValue(Idx));
+                  if (!I)
+                    continue;
+                  Loop *IL = LI.getLoopFor(I->getParent());
+                  if (IL && !IL->contains(OtherPN.getIncomingBlock(Idx)))
+                    InsertedNonLCSSAInsts.insert(I);
+                }
+
             // Splitting the edge can reduce the number of PHI entries we have.
             e = PN->getNumIncomingValues();
             BB = NewBB;
@@ -5909,10 +5954,17 @@ void LSRInstance::RewriteForPHI(PHINode *PN, const LSRUse &LU,
 
         // If the incoming block for this value is not in the loop, it means the
         // current PHI is not in a loop exit, so we must create a LCSSA PHI for
-        // the inserted value.
-        if (auto *I = dyn_cast<Instruction>(FullV))
-          if (L->contains(I) && !L->contains(BB))
-            InsertedNonLCSSAInsts.insert(I);
+        // the inserted value. When LCSSA must be preserved, the same goes for
+        // the values from the loop used by the instructions expanded in BB
+        // (e.g. after splitting a critical exit edge, the expansion can use
+        // the post-increment IV directly).
+        if (!L->contains(BB)) {
+          if (PreserveLCSSA)
+            collectLoopValuesUsedOutside(FullV, BB);
+          else if (auto *I = dyn_cast<Instruction>(FullV))
+            if (L->contains(I))
+              InsertedNonLCSSAInsts.insert(I);
+        }
 
         PN->setIncomingValue(i, FullV);
         Pair.first->second = FullV;
@@ -6050,6 +6102,27 @@ void LSRInstance::ImplementSolution(
       Changed = true;
     }
 
+  // The expander can also use the values of other loops from outside of them,
+  // e.g. the start of an addrec defined in a sibling loop of L, which reaches
+  // L through an LCSSA phi that SCEV looks through, in the preheader of L.
+  // This includes the reused values: once a later expansion reuses an IV phi
+  // or increment that an earlier one inserted, the expander no longer counts
+  // it as inserted. The values that existed before are already in LCSSA form.
+  if (PreserveLCSSA)
+    for (Instruction *Inserted :
+         Rewriter.getAllInsertedInstructions(/*IncludeReused=*/true))
+      for (Use &U : Inserted->operands()) {
+        auto *I = dyn_cast<Instruction>(U.get());
+        if (!I)
+          continue;
+        BasicBlock *UseBB = Inserted->getParent();
+        if (auto *PN = dyn_cast<PHINode>(Inserted))
+          UseBB = PN->getIncomingBlock(U);
+        Loop *IL = LI.getLoopFor(I->getParent());
+        if (IL && !IL->contains(UseBB))
+          InsertedNonLCSSAInsts.insert(I);
+      }
+
   auto InsertedInsts = InsertedNonLCSSAInsts.takeVector();
   formLCSSAForInstructions(InsertedInsts, DT, LI, &SE);
 
@@ -6117,11 +6190,13 @@ void LSRInstance::ImplementSolution(
 LSRInstance::LSRInstance(Loop *L, IVUsers &IU, ScalarEvolution &SE,
                          DominatorTree &DT, LoopInfo &LI,
                          const TargetTransformInfo &TTI, AssumptionCache &AC,
-                         TargetLibraryInfo &TLI, MemorySSAUpdater *MSSAU)
+                         TargetLibraryInfo &TLI, MemorySSAUpdater *MSSAU,
+                         bool PreserveLCSSA)
     : IU(IU), SE(SE), DT(DT), LI(LI), AC(AC), TLI(TLI), TTI(TTI), L(L),
-      MSSAU(MSSAU), AMK(PreferredAddresingMode.getNumOccurrences() > 0
-                            ? PreferredAddresingMode
-                            : TTI.getPreferredAddressingMode(L, &SE)),
+      MSSAU(MSSAU), PreserveLCSSA(PreserveLCSSA),
+      AMK(PreferredAddresingMode.getNumOccurrences() > 0
+              ? PreferredAddresingMode
+              : TTI.getPreferredAddressingMode(L, &SE)),
       Rewriter(SE, L->getHeader()->getDataLayout(), "lsr", false),
       BaselineCost(L, SE, TTI, AMK) {
   // If LoopSimplify form is not available, stay out of trouble.
@@ -7031,7 +7106,7 @@ static bool ReduceLoopStrength(Loop *L, IVUsers &IU, ScalarEvolution &SE,
                                DominatorTree &DT, LoopInfo &LI,
                                const TargetTransformInfo &TTI,
                                AssumptionCache &AC, TargetLibraryInfo &TLI,
-                               MemorySSA *MSSA) {
+                               MemorySSA *MSSA, bool PreserveLCSSA) {
 
   // Debug preservation - before we start removing anything identify which DVI
   // meet the salvageable criteria and store their DIExpression and SCEVs.
@@ -7046,7 +7121,7 @@ static bool ReduceLoopStrength(Loop *L, IVUsers &IU, ScalarEvolution &SE,
 
   // Run the main LSR transformation.
   const LSRInstance &Reducer =
-      LSRInstance(L, IU, SE, DT, LI, TTI, AC, TLI, MSSAU.get());
+      LSRInstance(L, IU, SE, DT, LI, TTI, AC, TLI, MSSAU.get(), PreserveLCSSA);
   Changed |= Reducer.getChanged();
 
   // Remove any extra phis created by processing inner loops.
@@ -7127,14 +7202,16 @@ bool LoopStrengthReduce::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
   MemorySSA *MSSA = nullptr;
   if (MSSAAnalysis)
     MSSA = &MSSAAnalysis->getMSSA();
-  return ReduceLoopStrength(L, IU, SE, DT, LI, TTI, AC, TLI, MSSA);
+  return ReduceLoopStrength(L, IU, SE, DT, LI, TTI, AC, TLI, MSSA,
+                            /*PreserveLCSSA=*/false);
 }
 
 PreservedAnalyses LoopStrengthReducePass::run(Loop &L, LoopAnalysisManager &AM,
                                               LoopStandardAnalysisResults &AR,
                                               LPMUpdater &) {
   if (!ReduceLoopStrength(&L, AM.getResult<IVUsersAnalysis>(L, AR), AR.SE,
-                          AR.DT, AR.LI, AR.TTI, AR.AC, AR.TLI, AR.MSSA))
+                          AR.DT, AR.LI, AR.TTI, AR.AC, AR.TLI, AR.MSSA,
+                          /*PreserveLCSSA=*/true))
     return PreservedAnalyses::all();
 
   auto PA = getLoopPassPreservedAnalyses();
