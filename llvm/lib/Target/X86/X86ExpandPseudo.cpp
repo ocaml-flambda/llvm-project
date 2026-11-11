@@ -14,6 +14,7 @@
 
 #include "X86.h"
 #include "X86FrameLowering.h"
+#include "X86InstrBuilder.h"
 #include "X86InstrInfo.h"
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
@@ -370,6 +371,22 @@ bool X86ExpandPseudo::expandMI(MachineBasicBlock &MBB,
     // Delete the pseudo instruction TCRETURN.
     MBB.erase(MBBI);
 
+    return true;
+  }
+  case X86::OXCAML_RAISE_NOTRACE: {
+    // rsp := ds.exn_handler; pop ds.exn_handler; ret, with ds in R14
+    Register DS = X86::R14;
+    int64_t Offset = MBBI->getOperand(0).getImm();
+    addRegOffset(BuildMI(MBB, MBBI, DL, TII->get(X86::MOV64rm), X86::RSP), DS,
+                 false, Offset);
+    addRegOffset(BuildMI(MBB, MBBI, DL, TII->get(X86::POP64rmm)), DS, false,
+                 Offset);
+    // The handler receives the exception in RAX and the runtime registers in
+    // R14 and R15: keep the pseudo's implicit uses of them on the return, so
+    // that later passes (e.g. the post-RA scheduler) keep them live.
+    MachineInstr &Ret = *BuildMI(MBB, MBBI, DL, TII->get(X86::RET64));
+    Ret.copyImplicitOps(*MBB.getParent(), *MBBI);
+    MBB.erase(MBBI);
     return true;
   }
   case X86::EH_RETURN:

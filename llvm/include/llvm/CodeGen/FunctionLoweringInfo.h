@@ -182,10 +182,11 @@ public:
   std::vector<std::pair<MachineInstr*, Register>> PHINodesToUpdate;
   unsigned OrigNumPHINodesToUpdate;
 
-  /// If the current MBB is a landing pad, the exception pointer and exception
-  /// selector registers are copied into these virtual registers by
-  /// SelectionDAGISel::PrepareEHLandingPad().
-  Register ExceptionPointerVirtReg, ExceptionSelectorVirtReg;
+  /// If the current MBB is a landing pad, the exception pointer, exception
+  /// selector and exception context registers are copied into these virtual
+  /// registers by SelectionDAGISel::PrepareEHLandingPad().
+  Register ExceptionPointerVirtReg, ExceptionSelectorVirtReg,
+      ExceptionContextVirtReg;
 
   /// The current call site index being processed, if any. 0 if none.
   unsigned CurCallSite = 0;

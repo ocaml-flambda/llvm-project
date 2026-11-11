@@ -39,6 +39,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GCStrategy.h"
 #include "llvm/IR/IRBuilder.h"
@@ -2353,6 +2354,18 @@ makeStatepointExplicitImpl(CallBase *Call, /* to replace */
         StatepointID, NumPatchBytes, CallTarget, II->getNormalDest(),
         II->getUnwindDest(), Flags, CallArgs, TransitionArgs, DeoptArgs,
         GCLive, "statepoint_token");
+
+    // The lowering of invokes with the OxCaml personality needs the trap block
+    // of the handler.
+    if (auto Trap = II->getOperandBundle(OxCamlTrapBundleTag)) {
+      SmallVector<OperandBundleDef, 4> Bundles;
+      SPInvoke->getOperandBundlesAsDefs(Bundles);
+      Bundles.emplace_back(*Trap);
+      InvokeInst *WithTrap =
+          InvokeInst::Create(SPInvoke, Bundles, SPInvoke->getIterator());
+      SPInvoke->eraseFromParent();
+      SPInvoke = WithTrap;
+    }
 
     SPInvoke->setCallingConv(II->getCallingConv());
 

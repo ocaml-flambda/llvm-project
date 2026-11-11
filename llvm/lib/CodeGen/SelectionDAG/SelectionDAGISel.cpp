@@ -1452,6 +1452,9 @@ bool SelectionDAGISel::PrepareEHLandingPad() {
     // Mark exception selector register as live in.
     if (MCRegister Reg = TLI->getExceptionSelectorRegister(PersonalityFn))
       FuncInfo->ExceptionSelectorVirtReg = MBB->addLiveIn(Reg, PtrRC);
+    // Mark exception context register as live in.
+    if (MCRegister Reg = TLI->getExceptionContextRegister(PersonalityFn))
+      FuncInfo->ExceptionContextVirtReg = MBB->addLiveIn(Reg, PtrRC);
   }
 
   return true;
@@ -1727,6 +1730,7 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
     // Setup an EH landing-pad block.
     FuncInfo->ExceptionPointerVirtReg = Register();
     FuncInfo->ExceptionSelectorVirtReg = Register();
+    FuncInfo->ExceptionContextVirtReg = Register();
     if (LLVMBB->isEHPad())
       if (!PrepareEHLandingPad())
         continue;

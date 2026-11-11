@@ -82,10 +82,11 @@ void DwarfCFIException::beginFunction(const MachineFunction *MF) {
       // ... and we're not explicitly asked not to emit it
       F.needsUnwindTableEntry();
 
+  // OxCaml exceptions do not use the unwinder.
   shouldEmitPersonality =
       (forceEmitPersonality ||
        (hasLandingPads && PerEncoding != dwarf::DW_EH_PE_omit)) &&
-      Per;
+      Per && classifyEHPersonality(Per) != EHPersonality::OxCaml;
 
   unsigned LSDAEncoding = TLOF.getLSDAEncoding();
   shouldEmitLSDA = shouldEmitPersonality &&

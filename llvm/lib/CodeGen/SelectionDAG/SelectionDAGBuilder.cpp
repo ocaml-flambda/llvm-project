@@ -78,6 +78,7 @@
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/IntrinsicsWebAssembly.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MemoryModelRelaxationAnnotations.h"
 #include "llvm/IR/Metadata.h"
@@ -3351,7 +3352,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
 
   // Deopt and ptrauth bundles are lowered in helper functions, and we don't
   // have to do anything here to lower funclet bundles.
-  constexpr uint32_t kAllowedBundles[] = {
+  // OxCaml trap bundles are lowered below.
+  const uint32_t kAllowedBundles[] = {
       LLVMContext::OB_deopt,
       LLVMContext::OB_gc_transition,
       LLVMContext::OB_gc_live,
@@ -3359,7 +3361,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
       LLVMContext::OB_cfguardtarget,
       LLVMContext::OB_ptrauth,
       LLVMContext::OB_clang_arc_attachedcall,
-      LLVMContext::OB_kcfi};
+      LLVMContext::OB_kcfi,
+      I.getContext().getOrInsertBundleTag(OxCamlTrapBundleTag)->getValue()};
   if (I.hasOperandBundlesOtherThan(kAllowedBundles)) {
     std::string Error;
     for (unsigned i = 0, e = I.getNumOperandBundles(); i != e; ++i) {
@@ -3374,6 +3377,18 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
     }
     reportFatalUsageError(
         Twine("cannot lower invokes with arbitrary operand bundles: ", Error));
+  }
+
+  // With the OxCaml personality, raises jump to the handler address in the
+  // trap block of the innermost handler, which must be the landing pad.
+  if (classifyEHPersonality(FuncInfo.Fn->getPersonalityFn()) ==
+      EHPersonality::OxCaml) {
+    auto TrapBundle = I.getOperandBundle(OxCamlTrapBundleTag);
+    if (!TrapBundle)
+      report_fatal_error("OxCaml invoke without a trap bundle");
+    const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+    DAG.setRoot(TLI.lowerOxCamlTrap(getRoot(), getCurSDLoc(), DAG,
+                                    getValue(TrapBundle->Inputs[0]), EHPadMBB));
   }
 
   const Value *Callee(I.getCalledOperand());
@@ -3402,6 +3417,23 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
     case Intrinsic::experimental_gc_statepoint:
       LowerStatepoint(cast<GCStatepointInst>(I), EHPadBB);
       break;
+    // Like wasm_throw below.
+    case Intrinsic::x86_oxcaml_raise_notrace: {
+      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+      SDLoc DL = getCurSDLoc();
+      std::array<SDValue, 6> Ops = {
+          getControlRoot(),
+          DAG.getTargetConstant(Intrinsic::x86_oxcaml_raise_notrace, DL,
+                                TLI.getPointerTy(DAG.getDataLayout())),
+          getValue(I.getArgOperand(0)),
+          getValue(I.getArgOperand(1)),
+          getValue(I.getArgOperand(2)),
+          DAG.getTargetConstant(
+              cast<ConstantInt>(I.getArgOperand(3))->getZExtValue(), DL,
+              MVT::i64)};
+      DAG.setRoot(DAG.getNode(ISD::INTRINSIC_VOID, DL, MVT::Other, Ops));
+      break;
+    }
     // wasm_throw, wasm_rethrow: This is usually done in visitTargetIntrinsic,
     // but these intrinsics are special because they can be invoked, so we
     // manually lower it to a DAG node here.
@@ -3537,14 +3569,21 @@ void SelectionDAGBuilder::visitLandingPadValue(const Instruction &I) {
       TLI.getExceptionSelectorRegister(PersonalityFn) == 0)
     return;
 
-  SmallVector<EVT, 2> ValueVTs;
+  // Landing pads return the exception pointer and the selector, then the
+  // exception context for personalities that have one (see
+  // TargetLowering::getExceptionContextRegister).
+  SmallVector<EVT, 3> ValueVTs;
   SDLoc dl = getCurSDLoc();
   ComputeValueVTs(TLI, DAG.getDataLayout(), I.getType(), ValueVTs);
-  assert(ValueVTs.size() == 2 && "Only two-valued landingpads are supported");
+  if (ValueVTs.size() == 3 && !FuncInfo.ExceptionContextVirtReg)
+    report_fatal_error("landingpad returns three values, but the personality "
+                       "has no exception context register");
+  assert((ValueVTs.size() == 2 || ValueVTs.size() == 3) &&
+         "Only two-valued and three-valued landingpads are supported");
 
-  // Get the two live-in registers as SDValues. The physregs have already been
+  // Get the live-in registers as SDValues. The physregs have already been
   // copied into virtual registers.
-  SDValue Ops[2];
+  SDValue Ops[3];
   if (FuncInfo.ExceptionPointerVirtReg) {
     Ops[0] = DAG.getZExtOrTrunc(
         DAG.getCopyFromReg(DAG.getEntryNode(), dl,
@@ -3559,10 +3598,16 @@ void SelectionDAGBuilder::visitLandingPadValue(const Instruction &I) {
                          FuncInfo.ExceptionSelectorVirtReg,
                          TLI.getPointerTy(DAG.getDataLayout())),
       dl, ValueVTs[1]);
+  if (ValueVTs.size() == 3)
+    Ops[2] = DAG.getZExtOrTrunc(
+        DAG.getCopyFromReg(DAG.getEntryNode(), dl,
+                           FuncInfo.ExceptionContextVirtReg,
+                           TLI.getPointerTy(DAG.getDataLayout())),
+        dl, ValueVTs[2]);
 
   // Merge into one.
-  SDValue Res = DAG.getNode(ISD::MERGE_VALUES, dl,
-                            DAG.getVTList(ValueVTs), Ops);
+  SDValue Res = DAG.getNode(ISD::MERGE_VALUES, dl, DAG.getVTList(ValueVTs),
+                            ArrayRef(Ops, ValueVTs.size()));
   setValue(&I, Res);
 }
 
@@ -9590,11 +9635,15 @@ void SelectionDAGBuilder::visitCall(const CallInst &I) {
   // Deopt bundles are lowered in LowerCallSiteWithDeoptBundle, and we don't
   // have to do anything here to lower funclet bundles.
   // CFGuardTarget bundles are lowered in LowerCallTo.
+  // OxCaml trap bundles are only meaningful on invokes.
   if (I.hasOperandBundlesOtherThan(
           {LLVMContext::OB_deopt, LLVMContext::OB_funclet,
            LLVMContext::OB_cfguardtarget, LLVMContext::OB_preallocated,
            LLVMContext::OB_clang_arc_attachedcall, LLVMContext::OB_kcfi,
-           LLVMContext::OB_convergencectrl}))
+           LLVMContext::OB_convergencectrl,
+           I.getContext()
+               .getOrInsertBundleTag(OxCamlTrapBundleTag)
+               ->getValue()}))
     reportFatalUsageError("cannot lower calls with arbitrary operand bundles!");
 
   SDValue Callee = getValue(I.getCalledOperand());

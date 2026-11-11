@@ -27695,6 +27695,24 @@ static SDValue LowerINTRINSIC_W_CHAIN(SDValue Op, const X86Subtarget &Subtarget,
 
     case llvm::Intrinsic::x86_seh_ehregnode:
       return MarkEHRegistrationNode(Op, DAG);
+    case llvm::Intrinsic::x86_oxcaml_raise_notrace: {
+      // The exception goes in RAX, like the result of a call, and the
+      // domain state and allocation pointers in R14 and R15, where handlers
+      // and the runtime expect them.
+      SDLoc dl(Op);
+      const X86RegisterInfo *TRI = Subtarget.getRegisterInfo();
+      SDValue Chain = DAG.getCopyToReg(Op.getOperand(0), dl, X86::RAX,
+                                       Op.getOperand(4), SDValue());
+      Chain = DAG.getCopyToReg(Chain, dl, X86::R14, Op.getOperand(2),
+                               Chain.getValue(1));
+      Chain = DAG.getCopyToReg(Chain, dl, X86::R15, Op.getOperand(3),
+                               Chain.getValue(1));
+      uint64_t Offset = Op.getConstantOperandVal(5);
+      return DAG.getNode(X86ISD::OXCAML_RAISE_NOTRACE, dl, MVT::Other, Chain,
+                         DAG.getTargetConstant(Offset, dl, MVT::i64),
+                         DAG.getRegisterMask(TRI->getNoPreservedMask()),
+                         Chain.getValue(1));
+    }
     case llvm::Intrinsic::x86_seh_ehguard:
       return MarkEHGuard(Op, DAG);
     case llvm::Intrinsic::x86_rdpkru: {
@@ -28338,7 +28356,55 @@ Register X86TargetLowering::getExceptionSelectorRegister(
   // Funclet personalities don't use selectors (the runtime does the selection).
   if (isFuncletEHPersonality(classifyEHPersonality(PersonalityFn)))
     return X86::NoRegister;
+  // OxCaml handlers receive the allocation pointer in R15.
+  if (classifyEHPersonality(PersonalityFn) == EHPersonality::OxCaml)
+    return X86::R15;
   return Subtarget.isTarget64BitLP64() ? X86::RDX : X86::EDX;
+}
+
+Register X86TargetLowering::getExceptionContextRegister(
+    const Constant *PersonalityFn) const {
+  // OxCaml handlers receive the domain state pointer in R14. It is not always
+  // the one from before the invoke: the fiber may have been resumed by another
+  // domain since.
+  if (classifyEHPersonality(PersonalityFn) == EHPersonality::OxCaml)
+    return X86::R14;
+  return X86::NoRegister;
+}
+
+SDValue X86TargetLowering::lowerOxCamlTrap(SDValue Chain, const SDLoc &DL,
+                                           SelectionDAG &DAG, SDValue Trap,
+                                           MachineBasicBlock *Pad) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  auto *TrapFI = dyn_cast<FrameIndexSDNode>(Trap);
+  if (!TrapFI || !Subtarget.isTarget64BitLP64())
+    report_fatal_error("OxCaml trap blocks must be static allocas on x86-64");
+  int FI = TrapFI->getIndex();
+
+  // Raises jump to the start of the landing pad, which restores the stack
+  // pointers from the position of the trap block. OXCAML_EH_PAD_ENTRY records
+  // it until then (see X86FrameLowering).
+  auto Entry = find_if(*Pad, [](const MachineInstr &MI) {
+    return MI.getOpcode() == X86::OXCAML_EH_PAD_ENTRY;
+  });
+  if (Entry == Pad->end()) {
+    BuildMI(*Pad, Pad->begin(), DL.getDebugLoc(),
+            Subtarget.getInstrInfo()->get(X86::OXCAML_EH_PAD_ENTRY))
+        .addFrameIndex(FI);
+    Pad->setMachineBlockAddressTaken();
+    Pad->setLabelMustBeEmitted();
+  } else if (Entry->getOperand(0).getIndex() != FI) {
+    report_fatal_error("OxCaml landing pad with several trap blocks");
+  }
+
+  // The trap block is [previous trap; handler address].
+  MVT PtrVT = getPointerTy(DAG.getDataLayout());
+  SDValue PadAddr =
+      DAG.getNode(getGlobalWrapperKind(nullptr, /*OpFlags=*/0), DL, PtrVT,
+                  DAG.getMCSymbol(Pad->getSymbol(), PtrVT));
+  SDValue Slot = DAG.getMemBasePlusOffset(Trap, TypeSize::getFixed(8), DL);
+  return DAG.getStore(Chain, DL, PadAddr, Slot,
+                      MachinePointerInfo::getFixedStack(MF, FI, 8));
 }
 
 bool X86TargetLowering::needsFixedCatchObjects() const {
@@ -35004,6 +35070,7 @@ const char *X86TargetLowering::getTargetNodeName(unsigned Opcode) const {
   NODE_NAME_CASE(EH_SJLJ_LONGJMP)
   NODE_NAME_CASE(EH_SJLJ_SETUP_DISPATCH)
   NODE_NAME_CASE(EH_RETURN)
+  NODE_NAME_CASE(OXCAML_RAISE_NOTRACE)
   NODE_NAME_CASE(TC_RETURN)
   NODE_NAME_CASE(FNSTCW16m)
   NODE_NAME_CASE(FLDCW16m)

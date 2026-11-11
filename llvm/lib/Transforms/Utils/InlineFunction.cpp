@@ -561,7 +561,8 @@ static Value *getUnwindDestToken(Instruction *EHPad,
 /// nodes in that block with the values specified in InvokeDestPHIValues.
 static BasicBlock *HandleCallsInBlockInlinedThroughInvoke(
     BasicBlock *BB, BasicBlock *UnwindEdge,
-    UnwindDestMemoTy *FuncletUnwindMap = nullptr) {
+    UnwindDestMemoTy *FuncletUnwindMap = nullptr,
+    const OperandBundleDef *OxCamlTrap = nullptr) {
   for (Instruction &I : llvm::make_early_inc_range(*BB)) {
     // We only need to check for function calls: inlined invoke
     // instructions require no special handling.
@@ -606,6 +607,22 @@ static BasicBlock *HandleCallsInBlockInlinedThroughInvoke(
 #endif // NDEBUG
     }
 
+    // With the OxCaml personality, the new invoke must name the trap block of
+    // the handler.
+    if (OxCamlTrap) {
+      SmallVector<OperandBundleDef, 2> Bundles;
+      CI->getOperandBundlesAsDefs(Bundles);
+      erase_if(Bundles, [](const OperandBundleDef &B) {
+        return B.getTag() == OxCamlTrapBundleTag;
+      });
+      Bundles.push_back(*OxCamlTrap);
+      auto *WithTrap = CallInst::Create(CI, Bundles, CI->getIterator());
+      WithTrap->takeName(CI);
+      CI->replaceAllUsesWith(WithTrap);
+      CI->eraseFromParent();
+      CI = WithTrap;
+    }
+
     changeToInvokeAndSplitBasicBlock(CI, UnwindEdge);
     return BB;
   }
@@ -628,6 +645,10 @@ static void HandleInlinedLandingPad(InvokeInst *II, BasicBlock *FirstNewBlock,
   // start of the inlined code to its end, checking for stuff we need to
   // rewrite.
   LandingPadInliningInfo Invoke(II);
+
+  std::optional<OperandBundleDef> OxCamlTrap;
+  if (auto Bundle = II->getOperandBundle(OxCamlTrapBundleTag))
+    OxCamlTrap.emplace(*Bundle);
 
   // Get all of the inlined landing pad instructions.
   SmallPtrSet<LandingPadInst*, 16> InlinedLPads;
@@ -652,7 +673,8 @@ static void HandleInlinedLandingPad(InvokeInst *II, BasicBlock *FirstNewBlock,
        BB != E; ++BB) {
     if (InlinedCodeInfo.ContainsCalls)
       if (BasicBlock *NewBB = HandleCallsInBlockInlinedThroughInvoke(
-              &*BB, Invoke.getOuterResumeDest()))
+              &*BB, Invoke.getOuterResumeDest(), /*FuncletUnwindMap=*/nullptr,
+              OxCamlTrap ? &*OxCamlTrap : nullptr))
         // Update any PHI nodes in the exceptional block to indicate that there
         // is now a new entry in them.
         Invoke.addIncomingPHIValuesFor(NewBB);
@@ -2502,6 +2524,9 @@ llvm::InlineResult llvm::InlineFunction(CallBase &CB, InlineFunctionInfo &IFI,
       if (Tag == LLVMContext::OB_clang_arc_attachedcall)
         continue;
       if (Tag == LLVMContext::OB_kcfi)
+        continue;
+      // ... and OxCaml trap bundles, which are added to inlined invokes.
+      if (OBUse.getTagName() == OxCamlTrapBundleTag)
         continue;
       if (Tag == LLVMContext::OB_convergencectrl) {
         ConvergenceControlToken = OBUse.Inputs[0].get();

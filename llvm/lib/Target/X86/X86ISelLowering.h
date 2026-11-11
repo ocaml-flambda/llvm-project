@@ -319,6 +319,9 @@ namespace llvm {
     // Exception Handling helpers.
     EH_RETURN,
 
+    // OxCaml raise without backtrace.
+    OXCAML_RAISE_NOTRACE,
+
     // SjLj exception handling setjmp.
     EH_SJLJ_SETJMP,
 
@@ -1576,6 +1579,15 @@ namespace llvm {
     /// exception typeid on entry to a landing pad.
     Register
     getExceptionSelectorRegister(const Constant *PersonalityFn) const override;
+
+    /// If a physical register, this returns the register that receives the
+    /// exception context on entry to a landing pad.
+    Register
+    getExceptionContextRegister(const Constant *PersonalityFn) const override;
+
+    SDValue lowerOxCamlTrap(SDValue Chain, const SDLoc &DL, SelectionDAG &DAG,
+                            SDValue Trap,
+                            MachineBasicBlock *Pad) const override;
 
     bool needsFixedCatchObjects() const override;
 

@@ -4277,6 +4277,10 @@ void X86FrameLowering::processFunctionBeforeFrameIndicesReplaced(
 
   if (STI.is32Bit() && MF.hasEHFunclets())
     restoreWinEHStackPointersInParent(MF);
+  const Function &F = MF.getFunction();
+  if (F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::OxCaml)
+    restoreOxCamlEHStackPointers(MF);
   // We have emitted prolog and epilog. Don't need stack pointer saving
   // instruction any more.
   if (MachineInstr *MI = X86FI->getStackPtrSaveMI()) {
@@ -4297,6 +4301,43 @@ void X86FrameLowering::restoreWinEHStackPointersInParent(
     if (NeedsRestore)
       restoreWin32EHStackPointers(MBB, MBB.begin(), DebugLoc(),
                                   /*RestoreSP=*/IsSEH);
+  }
+}
+
+void X86FrameLowering::restoreOxCamlEHStackPointers(MachineFunction &MF) const {
+  for (MachineBasicBlock &MBB : MF) {
+    auto Entry = find_if(MBB, [](const MachineInstr &MI) {
+      return MI.getOpcode() == X86::OXCAML_EH_PAD_ENTRY;
+    });
+    if (Entry == MBB.end())
+      continue;
+    int FI = Entry->getOperand(0).getIndex();
+    Entry->eraseFromParent();
+    // The stack pointer at the landing pad is computed from the position of
+    // the trap block, which requires a static frame.
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    if (MFI.hasVarSizedObjects() || TRI->hasStackRealignment(MF) ||
+        !hasReservedCallFrame(MF))
+      report_fatal_error(
+          "OxCaml exception handlers require a static frame in '" +
+          MF.getName() + "'");
+    // Raises pop the two words of the trap block. This must come before any
+    // code using the stack pointers, including reloads.
+    MachineBasicBlock::iterator MBBI = MBB.begin();
+    DebugLoc DL;
+    Register SPReg;
+    int64_t TrapFromSP =
+        getFrameIndexReferenceSP(MF, FI, SPReg, MFI.getStackSize()).getFixed();
+    if (TrapFromSP + 16 != 0)
+      addRegOffset(BuildMI(MBB, MBBI, DL, TII.get(X86::LEA64r), StackPtr),
+                   StackPtr, false, -(TrapFromSP + 16));
+    if (hasFP(MF)) {
+      Register FPReg;
+      int64_t TrapFromFP = getFrameIndexReference(MF, FI, FPReg).getFixed();
+      assert(FPReg == TRI->getFramePtr() && "expected FP-relative");
+      addRegOffset(BuildMI(MBB, MBBI, DL, TII.get(X86::LEA64r), FPReg),
+                   StackPtr, false, TrapFromSP - TrapFromFP);
+    }
   }
 }
 

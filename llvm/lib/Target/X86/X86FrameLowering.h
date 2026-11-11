@@ -228,6 +228,11 @@ public:
 
   void restoreWinEHStackPointersInParent(MachineFunction &MF) const;
 
+  /// Raises in OxCaml leave the stack pointer right after the trap block, and
+  /// do not restore the frame pointer: restore both at the start of landing
+  /// pads.
+  void restoreOxCamlEHStackPointers(MachineFunction &MF) const;
+
   int getInitialCFAOffset(const MachineFunction &MF) const override;
 
   Register getInitialCFARegister(const MachineFunction &MF) const override;
