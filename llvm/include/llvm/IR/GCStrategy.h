@@ -77,6 +77,24 @@ protected:
                          /// this function's calls.
                          /// This should only be set if UseStatepoints is set.
 
+  bool SupportsDerivedPointers = true; /// If UseRS4GC is set and this is not,
+                                       /// RewriteStatepointsForGC never
+                                       /// reports derived pointers to the
+                                       /// collector: they are recomputed from
+                                       /// their (relocated) base after each
+                                       /// statepoint.
+
+  bool AllowGCPointersInAllocas = true; /// If UseRS4GC is set and this is not,
+                                        /// RewriteStatepointsForGC reports an
+                                        /// error for GC pointers held in
+                                        /// allocas, which it does not track.
+
+  bool CalleeOwnsArguments = false; /// If UseRS4GC is set and this is set,
+                                    /// GC pointers passed to a call that may
+                                    /// collect are not live across it unless
+                                    /// they are used later: the callee keeps
+                                    /// them alive if it needs them.
+
   bool NeededSafePoints = false;    ///< if set, calls are inferred to be safepoints
   bool UsesMetadata = false;     ///< If set, backend must emit metadata tables.
 
@@ -110,6 +128,18 @@ public:
            "GC strategy has useRS4GC but not useStatepoints set");
     return UseRS4GC;
   }
+
+  /// Returns false if the collector cannot relocate derived pointers, i.e.
+  /// only base pointers may be live across statepoints.
+  bool supportsDerivedPointers() const { return SupportsDerivedPointers; }
+
+  /// Returns false if GC pointers must never be held in allocas when
+  /// RewriteStatepointsForGC runs.
+  bool allowGCPointersInAllocas() const { return AllowGCPointersInAllocas; }
+
+  /// Returns true if the arguments of a call that may collect are only live
+  /// across it if they are used after it.
+  bool calleeOwnsArguments() const { return CalleeOwnsArguments; }
 
   ///@}
 

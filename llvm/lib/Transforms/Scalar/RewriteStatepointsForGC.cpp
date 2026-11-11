@@ -20,6 +20,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -276,7 +277,6 @@ static bool isHandledGCPointerType(Type *T, GCStrategy *GC) {
   return false;
 }
 
-#ifndef NDEBUG
 /// Returns true if this type contains a gc pointer whether we know how to
 /// handle that type or not.
 static bool containsGCPtrType(Type *Ty, GCStrategy *GC) {
@@ -292,13 +292,240 @@ static bool containsGCPtrType(Type *Ty, GCStrategy *GC) {
   return false;
 }
 
+#ifndef NDEBUG
 // Returns true if this is a type which a) is a gc pointer or contains a GC
-// pointer and b) is of a type which the code doesn't expect (i.e. first class
-// aggregates).  Used to trip assertions.
+// pointer and b) is of a type which the code doesn't expect.  Used to trip
+// assertions.  First class aggregates are not live values, but are allowed as
+// operands: [splitGCAggregateLiveRanges] ensures that they are never live
+// across a statepoint.
 static bool isUnhandledGCPointerType(Type *Ty, GCStrategy *GC) {
-  return containsGCPtrType(Ty, GC) && !isHandledGCPointerType(Ty, GC);
+  return containsGCPtrType(Ty, GC) && !isHandledGCPointerType(Ty, GC) &&
+         !Ty->isAggregateType();
 }
 #endif
+
+/// Collects the index paths of the non-aggregate leaves of [Ty].
+static void
+collectAggregateLeaves(Type *Ty, SmallVectorImpl<unsigned> &Path,
+                       SmallVectorImpl<SmallVector<unsigned, 2>> &Leaves) {
+  if (auto *ST = dyn_cast<StructType>(Ty)) {
+    for (unsigned I = 0, E = ST->getNumElements(); I != E; ++I) {
+      Path.push_back(I);
+      collectAggregateLeaves(ST->getElementType(I), Path, Leaves);
+      Path.pop_back();
+    }
+  } else if (auto *AT = dyn_cast<ArrayType>(Ty)) {
+    for (unsigned I = 0, E = AT->getNumElements(); I != E; ++I) {
+      Path.push_back(I);
+      collectAggregateLeaves(AT->getElementType(), Path, Leaves);
+      Path.pop_back();
+    }
+  } else {
+    Leaves.emplace_back(Path.begin(), Path.end());
+  }
+}
+
+/// Returns true if \p AI may hold a GC pointer: if it has a GC pointer type, or
+/// if a GC pointer is stored to it, at any offset, or copied to it from GC
+/// memory. Escapes of its address (e.g. to calls) are not followed.
+static bool allocaMayHoldGCPointer(AllocaInst *AI, GCStrategy *GC) {
+  if (containsGCPtrType(AI->getAllocatedType(), GC))
+    return true;
+  SmallPtrSet<Value *, 8> Visited;
+  SmallVector<Value *, 8> Worklist = {AI};
+  while (!Worklist.empty()) {
+    Value *Addr = Worklist.pop_back_val();
+    if (!Visited.insert(Addr).second)
+      continue;
+    for (User *U : Addr->users()) {
+      if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U) ||
+          isa<AddrSpaceCastInst>(U) || isa<PHINode>(U) || isa<SelectInst>(U)) {
+        Worklist.push_back(U);
+        continue;
+      }
+      Value *Stored = nullptr;
+      if (auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getPointerOperand() == Addr)
+          Stored = SI->getValueOperand();
+      } else if (auto *RMW = dyn_cast<AtomicRMWInst>(U)) {
+        if (RMW->getPointerOperand() == Addr)
+          Stored = RMW->getValOperand();
+      } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(U)) {
+        if (CX->getPointerOperand() == Addr)
+          Stored = CX->getNewValOperand();
+      } else if (auto *MT = dyn_cast<MemTransferInst>(U)) {
+        if (MT->getRawDest() == Addr &&
+            isGCPointerType(MT->getRawSource()->getType(), GC))
+          return true;
+      }
+      if (Stored && containsGCPtrType(Stored->getType(), GC))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// RS4GC does not track GC pointers in memory. Report an error for those held
+/// in allocas if the GC strategy does not allow it (e.g. because the frontend
+/// relies on SROA/mem2reg to promote them).
+static void checkNoGCPointersInAllocas(Function &F, GCStrategy *GC) {
+  for (Instruction &I : instructions(F)) {
+    auto *AI = dyn_cast<AllocaInst>(&I);
+    if (AI && allocaMayHoldGCPointer(AI, GC))
+      F.getContext().emitError(AI, "GC pointer held in an alloca in '" +
+                                       F.getName() +
+                                       "' would not be relocated");
+  }
+}
+
+/// Returns true if [Def] may be live across a parse point: conservatively,
+/// unless all its uses are in its block with no parse point in between.
+static bool
+mayBeLiveAcrossParsePoint(Instruction *Def,
+                          const SmallPtrSetImpl<Instruction *> &ParsePoints) {
+  Instruction *LastUser = nullptr;
+  for (User *U : Def->users()) {
+    auto *I = cast<Instruction>(U);
+    if (I->getParent() != Def->getParent() || isa<PHINode>(I) ||
+        I->comesBefore(Def))
+      return true;
+    if (!LastUser || LastUser->comesBefore(I))
+      LastUser = I;
+  }
+  if (!LastUser)
+    return false;
+  for (Instruction *I = Def->getNextNode(); I != LastUser; I = I->getNextNode())
+    if (ParsePoints.contains(I))
+      return true;
+  return false;
+}
+
+/// First class aggregates containing GC pointers (e.g. multiple return values)
+/// cannot be relocated.  Make sure none of them is live across a statepoint:
+/// each one is decomposed into its leaves right after its definition, and
+/// rebuilt right before every use that is not an extract of a leaf.
+static bool splitGCAggregateLiveRanges(Function &F, DominatorTree &DT,
+                                       GCStrategy *GC,
+                                       ArrayRef<CallBase *> ParsePointNeeded) {
+  SmallPtrSet<Instruction *, 16> ParsePoints(ParsePointNeeded.begin(),
+                                             ParsePointNeeded.end());
+  SmallVector<Instruction *, 16> Defs;
+  for (Instruction &I : instructions(F))
+    if (I.getType()->isAggregateType() && containsGCPtrType(I.getType(), GC) &&
+        mayBeLiveAcrossParsePoint(&I, ParsePoints))
+      Defs.push_back(&I);
+  if (Defs.empty())
+    return false;
+
+  // Phis of EH pads, replaced by phis of the leaves; erased at the end.
+  SmallPtrSet<PHINode *, 4> DeadPhis;
+  for (unsigned DefIdx = 0; DefIdx < Defs.size(); ++DefIdx) {
+    Instruction *Def = Defs[DefIdx];
+    if (auto *PN = dyn_cast<PHINode>(Def); PN && DeadPhis.contains(PN))
+      continue;
+    if (auto *II = dyn_cast<InvokeInst>(Def))
+      if (!II->getNormalDest()->getSinglePredecessor())
+        SplitEdge(II->getParent(), II->getNormalDest(), &DT);
+    std::optional<BasicBlock::iterator> InsertPt =
+        Def->getInsertionPointAfterDef();
+    assert(InsertPt && "no insertion point after aggregate definition");
+
+    SmallVector<unsigned, 4> Path;
+    SmallVector<SmallVector<unsigned, 2>, 4> LeafPaths;
+    collectAggregateLeaves(Def->getType(), Path, LeafPaths);
+    IRBuilder<> Builder(Def->getParent()->getContext());
+    Builder.SetInsertPoint(*InsertPt);
+    SmallVector<Value *, 4> Leaves;
+    for (auto &LeafPath : LeafPaths)
+      Leaves.push_back(Builder.CreateExtractValue(Def, LeafPath));
+
+    SmallVector<Use *, 8> Uses;
+    for (Use &U : Def->uses())
+      Uses.push_back(&U);
+    for (Use *UP : Uses) {
+      Use &U = *UP;
+      // Already replaced along with another incoming value of the same phi.
+      if (U.get() != Def)
+        continue;
+      auto *User = cast<Instruction>(U.getUser());
+      if (is_contained(Leaves, User))
+        continue;
+      if (auto *EV = dyn_cast<ExtractValueInst>(User)) {
+        auto It = find_if(LeafPaths, [&](const SmallVector<unsigned, 2> &P) {
+          return ArrayRef<unsigned>(P) == EV->getIndices();
+        });
+        if (It != LeafPaths.end()) {
+          EV->replaceAllUsesWith(Leaves[It - LeafPaths.begin()]);
+          EV->eraseFromParent();
+          continue;
+        }
+      }
+      auto *PN = dyn_cast<PHINode>(User);
+      if (PN && PN->getParent()->isEHPad()) {
+        // The unwind edge to an EH pad cannot be split, and rebuilding the
+        // aggregate before the invoke would leave it live across it: give
+        // each leaf its own phi, and rebuild the aggregate after the pad.
+        Builder.SetInsertPoint(PN);
+        SmallVector<Value *, 4> LeafPhis;
+        for (auto [LeafPath, Leaf] : zip(LeafPaths, Leaves)) {
+          PHINode *LeafPhi =
+              Builder.CreatePHI(Leaf->getType(), PN->getNumIncomingValues());
+          for (unsigned Idx = 0; Idx < PN->getNumIncomingValues(); ++Idx) {
+            Value *In = PN->getIncomingValue(Idx);
+            BasicBlock *InBB = PN->getIncomingBlock(Idx);
+            Value *InLeaf = nullptr;
+            if (In == Def)
+              InLeaf = Leaf;
+            else if (auto *C = dyn_cast<Constant>(In))
+              InLeaf = ConstantFoldExtractValueInstruction(C, LeafPath);
+            if (!InLeaf)
+              InLeaf = ExtractValueInst::Create(
+                  In, LeafPath, "", InBB->getTerminator()->getIterator());
+            LeafPhi->addIncoming(InLeaf, InBB);
+          }
+          LeafPhis.push_back(LeafPhi);
+        }
+        Builder.SetInsertPoint(PN->getParent()->getFirstInsertionPt());
+        Value *Rebuilt = PoisonValue::get(PN->getType());
+        for (auto [LeafPath, LeafPhi] : zip(LeafPaths, LeafPhis))
+          Rebuilt = Builder.CreateInsertValue(Rebuilt, LeafPhi, LeafPath);
+        PN->replaceAllUsesWith(Rebuilt);
+        for (unsigned Idx = 0; Idx < PN->getNumIncomingValues(); ++Idx)
+          PN->setIncomingValue(Idx, PoisonValue::get(PN->getType()));
+        DeadPhis.insert(PN);
+        if (auto *RI = dyn_cast<Instruction>(Rebuilt);
+            RI && mayBeLiveAcrossParsePoint(RI, ParsePoints))
+          Defs.push_back(RI);
+        continue;
+      }
+      // Rebuild the aggregate right before the use.
+      BasicBlock *Pred = nullptr;
+      if (PN) {
+        Pred = PN->getIncomingBlock(U);
+        if (isa<InvokeInst>(Pred->getTerminator()))
+          Pred = SplitEdge(Pred, PN->getParent(), &DT);
+        Builder.SetInsertPoint(Pred->getTerminator());
+      } else {
+        Builder.SetInsertPoint(User);
+      }
+      Value *Rebuilt = PoisonValue::get(Def->getType());
+      for (auto [LeafPath, Leaf] : zip(LeafPaths, Leaves))
+        Rebuilt = Builder.CreateInsertValue(Rebuilt, Leaf, LeafPath);
+      if (!PN) {
+        U.set(Rebuilt);
+        continue;
+      }
+      // A phi must have the same incoming value for every edge from a block.
+      for (unsigned Idx = 0; Idx < PN->getNumIncomingValues(); ++Idx)
+        if (PN->getIncomingBlock(Idx) == Pred &&
+            PN->getIncomingValue(Idx) == Def)
+          PN->setIncomingValue(Idx, Rebuilt);
+    }
+  }
+  for (PHINode *PN : DeadPhis)
+    PN->eraseFromParent();
+  return true;
+}
 
 // Return the name of the value suffixed with the provided value, or if the
 // value didn't have a name, the default value specified.
@@ -377,6 +604,14 @@ static Value *findBaseDefiningValueOfVector(Value *I, DefiningValueMapTy &Cache,
   if (isa<LoadInst>(I)) {
     Cache[I] = I;
     setKnownBase(I, /* IsKnownBase */true, KnownBases);
+    return I;
+  }
+
+  // As for scalars, we assume that GC pointers created by inttoptr are base
+  // pointers. Vector ones arise from vectorized scalar inttoptrs.
+  if (isa<IntToPtrInst>(I)) {
+    Cache[I] = I;
+    setKnownBase(I, /* IsKnownBase */ true, KnownBases);
     return I;
   }
 
@@ -1629,6 +1864,49 @@ public:
 
 } // end anonymous namespace
 
+static void makeTokenLandingPad(LandingPadInst *LP) {
+  auto *Token =
+      LandingPadInst::Create(Type::getTokenTy(LP->getContext()),
+                             LP->getNumClauses(), "", LP->getIterator());
+  Token->setCleanup(LP->isCleanup());
+  for (unsigned I = 0, E = LP->getNumClauses(); I != E; ++I)
+    Token->addClause(LP->getClause(I));
+  Token->setDebugLoc(LP->getDebugLoc());
+  if (LP->use_empty()) {
+    LP->eraseFromParent();
+    return;
+  }
+  Function *ValueFn = Intrinsic::getOrInsertDeclaration(
+      LP->getModule(), Intrinsic::experimental_gc_landingpad_value,
+      {LP->getType()});
+  auto *Value = CallInst::Create(ValueFn, {Token}, "", LP->getIterator());
+  Value->takeName(LP);
+  Value->setDebugLoc(LP->getDebugLoc());
+  LP->replaceAllUsesWith(Value);
+  LP->eraseFromParent();
+}
+
+/// Relocates on the exceptional path of an invoke refer to its landing pad,
+/// which must then be a token. Turn the landing pads of \p F into tokens (they
+/// all have the same type), getting the values they return from
+/// llvm.experimental.gc.landingpad.value instead.
+static void makeTokenLandingPads(Function &F) {
+  SmallVector<LandingPadInst *, 4> ToConvert;
+  bool HasResume = false;
+  for (BasicBlock &BB : F) {
+    LandingPadInst *LP = BB.getLandingPadInst();
+    if (LP && !LP->getType()->isTokenTy())
+      ToConvert.push_back(LP);
+    HasResume |= isa<ResumeInst>(BB.getTerminator());
+  }
+  // Resumes would need to return the type of the landing pads.
+  if (!ToConvert.empty() && HasResume)
+    report_fatal_error("gc pointers live into landing pads returning values "
+                       "are not supported in functions with resume");
+  for (LandingPadInst *LP : ToConvert)
+    makeTokenLandingPad(LP);
+}
+
 static StringRef getDeoptLowering(CallBase *Call) {
   const char *DeoptLowering = "deopt-lowering";
   if (Call->hasFnAttr(DeoptLowering)) {
@@ -2533,6 +2811,46 @@ static void rematerializeLiveValuesAtUses(
   }
 }
 
+/// For collectors that cannot relocate derived pointers: replace every derived
+/// pointer still live across the statepoint with its base plus an offset
+/// computed before the statepoint, so that only base pointers are relocated.
+static void
+rematerializeDerivedPointersFromBase(CallBase *Call,
+                                     PartiallyConstructedSafepointRecord &Info,
+                                     PointerToBaseTy &PointerToBase) {
+  SmallVector<Value *, 32> LiveValuesToBeDeleted;
+  const DataLayout &DL = Call->getDataLayout();
+  for (Value *LiveValue : Info.LiveSet) {
+    Value *Base = PointerToBase[LiveValue];
+    if (Base == LiveValue)
+      continue;
+    LiveValuesToBeDeleted.push_back(LiveValue);
+
+    // The offset is an integer (a vector of them for a vector of pointers),
+    // computed before the statepoint while both pointers are still valid.
+    IRBuilder<> Builder(Call);
+    Type *IntTy = DL.getIndexType(LiveValue->getType());
+    Value *Offset = Builder.CreateSub(Builder.CreatePtrToInt(LiveValue, IntTy),
+                                      Builder.CreatePtrToInt(Base, IntTy),
+                                      LiveValue->getName() + ".offset");
+
+    auto Rematerialize = [&](BasicBlock::iterator InsertBefore) {
+      auto *Remat = GetElementPtrInst::Create(
+          Builder.getInt8Ty(), Base, {Offset}, LiveValue->getName() + ".remat",
+          InsertBefore);
+      Info.RematerializedValues[Remat] = LiveValue;
+    };
+    if (auto *Invoke = dyn_cast<InvokeInst>(Call)) {
+      Rematerialize(Invoke->getNormalDest()->getFirstInsertionPt());
+      Rematerialize(Invoke->getUnwindDest()->getFirstInsertionPt());
+    } else {
+      Rematerialize(Call->getNextNode()->getIterator());
+    }
+  }
+  for (Value *LiveValue : LiveValuesToBeDeleted)
+    Info.LiveSet.remove(LiveValue);
+}
+
 // From the statepoint live set pick values that are cheaper to recompute then
 // to relocate. Remove this values from the live set, rematerialize them after
 // statepoint and record them in "Info" structure. Note that similar to
@@ -2802,11 +3120,24 @@ static bool insertParsePoints(Function &F, DominatorTree &DT,
   for (size_t i = 0; i < Records.size(); i++)
     rematerializeLiveValues(ToUpdate[i], Records[i], PointerToBase,
                             RematerizationCandidates, TTI);
+  if (!GC->supportsDerivedPointers())
+    for (size_t i = 0; i < Records.size(); i++)
+      rematerializeDerivedPointersFromBase(ToUpdate[i], Records[i],
+                                           PointerToBase);
 
   // We need this to safely RAUW and delete call or invoke return values that
   // may themselves be live over a statepoint.  For details, please see usage in
   // makeStatepointExplicitImpl.
   std::vector<DeferredReplacement> Replacements;
+
+  // Relocates on the exceptional path of an invoke need a token landing pad.
+  // Convert them all before rewriting any invoke, as converting them replaces
+  // the landing pads already recorded as unwind tokens.
+  for (size_t i = 0; i < Records.size(); i++)
+    if (isa<InvokeInst>(ToUpdate[i]) && !Records[i].LiveSet.empty()) {
+      makeTokenLandingPads(F);
+      break;
+    }
 
   // Now run through and replace the existing statepoints with new ones with
   // the live variables listed.  We do not yet update uses of the values being
@@ -3045,6 +3376,10 @@ bool RewriteStatepointsForGC::runOnFunction(Function &F, DominatorTree &DT,
         return false;
       if (callsGCLeafFunction(Call, TLI))
         return false;
+      // Nothing is live after a musttail call, and statepoints cannot be
+      // musttail.
+      if (Call->isMustTailCall())
+        return false;
 
       // Normally it's up to the frontend to make sure that non-leaf calls also
       // have proper deopt state if it is required. We make an exception for
@@ -3105,6 +3440,14 @@ bool RewriteStatepointsForGC::runOnFunction(Function &F, DominatorTree &DT,
   for (BasicBlock &BB : F)
     if (BB.getUniquePredecessor())
       MadeChange |= FoldSingleEntryPHINodes(&BB);
+
+  {
+    std::unique_ptr<GCStrategy> GC = findGCStrategy(F);
+    if (!GC->allowGCPointersInAllocas())
+      checkNoGCPointersInAllocas(F, GC.get());
+    MadeChange |=
+        splitGCAggregateLiveRanges(F, DT, GC.get(), ParsePointNeeded);
+  }
 
   // Before we start introducing relocations, we want to tweak the IR a bit to
   // avoid unfortunate code generation effects.  The main example is that we
@@ -3360,8 +3703,12 @@ static void findLiveSetAtInst(Instruction *Inst, GCPtrLivenessData &Data,
   // call result is not live (normal), nor are it's arguments
   // (unless they're used again later).  This adjustment is
   // specifically what we need to relocate
-  computeLiveInValues(BB->rbegin(), ++Inst->getIterator().getReverse(), LiveOut,
-                      GC);
+  // Note that the range includes the statepoint itself, so its arguments are
+  // live across it, unless the GC strategy says the callee owns them.
+  auto End = Inst->getIterator().getReverse();
+  if (!GC->calleeOwnsArguments())
+    ++End;
+  computeLiveInValues(BB->rbegin(), End, LiveOut, GC);
   LiveOut.remove(Inst);
   Out.insert_range(LiveOut);
 }

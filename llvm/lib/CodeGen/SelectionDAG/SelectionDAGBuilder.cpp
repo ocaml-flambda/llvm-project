@@ -3517,6 +3517,15 @@ void SelectionDAGBuilder::visitResume(const ResumeInst &RI) {
 }
 
 void SelectionDAGBuilder::visitLandingPad(const LandingPadInst &LP) {
+  // If landingpad's return type is token type, we don't create DAG nodes
+  // for its exception pointer and selector value. They are extracted with
+  // llvm.experimental.gc.landingpad.value instead, if at all.
+  if (LP.getType()->isTokenTy())
+    return;
+  visitLandingPadValue(LP);
+}
+
+void SelectionDAGBuilder::visitLandingPadValue(const Instruction &I) {
   assert(FuncInfo.MBB->isEHPad() &&
          "Call to landingpad not in landing pad!");
 
@@ -3528,16 +3537,9 @@ void SelectionDAGBuilder::visitLandingPad(const LandingPadInst &LP) {
       TLI.getExceptionSelectorRegister(PersonalityFn) == 0)
     return;
 
-  // If landingpad's return type is token type, we don't create DAG nodes
-  // for its exception pointer and selector value. The extraction of exception
-  // pointer or selector value from token type landingpads is not currently
-  // supported.
-  if (LP.getType()->isTokenTy())
-    return;
-
   SmallVector<EVT, 2> ValueVTs;
   SDLoc dl = getCurSDLoc();
-  ComputeValueVTs(TLI, DAG.getDataLayout(), LP.getType(), ValueVTs);
+  ComputeValueVTs(TLI, DAG.getDataLayout(), I.getType(), ValueVTs);
   assert(ValueVTs.size() == 2 && "Only two-valued landingpads are supported");
 
   // Get the two live-in registers as SDValues. The physregs have already been
@@ -3561,7 +3563,7 @@ void SelectionDAGBuilder::visitLandingPad(const LandingPadInst &LP) {
   // Merge into one.
   SDValue Res = DAG.getNode(ISD::MERGE_VALUES, dl,
                             DAG.getVTList(ValueVTs), Ops);
-  setValue(&LP, Res);
+  setValue(&I, Res);
 }
 
 void SelectionDAGBuilder::UpdateSplitBlock(MachineBasicBlock *First,
@@ -7674,6 +7676,9 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
     return;
   case Intrinsic::experimental_gc_relocate:
     visitGCRelocate(cast<GCRelocateInst>(I));
+    return;
+  case Intrinsic::experimental_gc_landingpad_value:
+    visitLandingPadValue(I);
     return;
   case Intrinsic::instrprof_cover:
     llvm_unreachable("instrprof failed to lower a cover");

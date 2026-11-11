@@ -5932,6 +5932,12 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
           "gc.result result type does not match wrapped callee", Call);
     break;
   }
+  case Intrinsic::experimental_gc_landingpad_value: {
+    auto *LP = dyn_cast<LandingPadInst>(Call.getArgOperand(0));
+    Check(LP && LP->getParent() == Call.getParent(),
+          "gc.landingpad.value must take the landingpad of its block", Call);
+    break;
+  }
   case Intrinsic::experimental_gc_relocate: {
     Check(Call.arg_size() == 3, "wrong number of arguments", Call);
 
