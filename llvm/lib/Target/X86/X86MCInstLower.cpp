@@ -786,6 +786,18 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
                                     X86MCInstLower &MCIL) {
   assert(Subtarget->is64Bit() && "Statepoint currently only supports X86-64");
 
+  // OxCaml frame descriptors give the size of the frame at each call: the
+  // stack pointer must be at a fixed distance from the return address at
+  // every statepoint, so the call frame must be reserved in the prologue (no
+  // pushed arguments or dynamic allocas) and the stack must not be realigned.
+  const Function &F = MF->getFunction();
+  if (F.hasGC() && F.getGC() == "oxcaml" &&
+      (!Subtarget->getFrameLowering()->hasReservedCallFrame(*MF) ||
+       Subtarget->getRegisterInfo()->hasStackRealignment(*MF)))
+    report_fatal_error("[OxCaml] frametables cannot describe the statepoints "
+                       "of '" +
+                       F.getName() + "', whose stack pointer moves");
+
   NoAutoPaddingScope NoPadScope(*OutStreamer);
 
   StatepointOpers SOpers(&MI);

@@ -25,6 +25,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/iterator_range.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -130,6 +131,9 @@ static std::unique_ptr<GCStrategy> findGCStrategy(Function &F);
 
 static bool shouldRewriteStatepointsIn(Function &F);
 
+static bool lowerOxCamlGCCasts(Function &F);
+static bool foldConstantGCPointers(Function &F);
+
 PreservedAnalyses RewriteStatepointsForGC::run(Module &M,
                                                ModuleAnalysisManager &AM) {
   bool Changed = false;
@@ -147,7 +151,10 @@ PreservedAnalyses RewriteStatepointsForGC::run(Module &M,
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
     auto &TLI = FAM.getResult<TargetLibraryAnalysis>(F);
+    if (!findGCStrategy(F)->allowGCPointerCasts())
+      Changed |= foldConstantGCPointers(F);
     Changed |= runOnFunction(F, DT, TTI, TLI);
+    Changed |= lowerOxCamlGCCasts(F);
   }
   if (!Changed)
     return PreservedAnalyses::all();
@@ -376,6 +383,214 @@ static void checkNoGCPointersInAllocas(Function &F, GCStrategy *GC) {
                                        F.getName() +
                                        "' would not be relocated");
   }
+}
+
+/// Report an error for casts of GC pointers to integers or non-GC pointers if
+/// the GC strategy does not allow them: the optimizer may have reused their
+/// results after statepoints, where the GC may have moved the objects.
+///
+/// The frontend takes addresses with llvm.oxcaml.gc.ptrtoint instead, which
+/// relies on calls that may collect writing inaccessible memory. Functions
+/// defined in the module can only be inferred not to write memory if they do
+/// not collect, so only check calls to the others.
+static void checkNoGCPointerCasts(Function &F, GCStrategy *GC,
+                                  ArrayRef<CallBase *> ParsePoints) {
+  for (CallBase *Call : ParsePoints) {
+    // Not getCalledFunction(): the call may not have the type of the callee,
+    // whose attributes still apply.
+    auto *Callee =
+        dyn_cast<Function>(Call->getCalledOperand()->stripPointerCasts());
+    if (Callee && !Callee->isDeclaration())
+      continue;
+    if (!isModSet(
+            Call->getMemoryEffects().getModRef(IRMemLocation::InaccessibleMem)))
+      F.getContext().emitError(Call,
+                               "call that may collect in '" + F.getName() +
+                                   "' does not write inaccessible memory");
+  }
+  for (Instruction &I : instructions(F)) {
+    if (!isa<PtrToIntInst>(I) && !isa<AddrSpaceCastInst>(I))
+      continue;
+    if (containsGCPtrType(I.getOperand(0)->getType(), GC) &&
+        !containsGCPtrType(I.getType(), GC))
+      F.getContext().emitError(&I, "cast of a GC pointer in '" + F.getName() +
+                                       "' may be reused after it moves");
+  }
+}
+
+/// Returns true if a parse point may run after [Def] and before the use of
+/// [Def] by [User]: a backward walk from the use that stops at [Def].
+static bool isLiveAcrossParsePoint(Instruction *Def, Instruction *User,
+                                   const DenseSet<Instruction *> &ParsePoints) {
+  // Scans a block backwards from [End]. Returns 1 if it finds a parse point, 0
+  // if it finds [Def] first, -1 if neither.
+  auto scan = [&](BasicBlock *BB, BasicBlock::iterator End) {
+    for (auto It = End; It != BB->begin();) {
+      --It;
+      if (&*It == Def)
+        return 0;
+      if (ParsePoints.contains(&*It))
+        return 1;
+    }
+    return -1;
+  };
+  SmallVector<BasicBlock *, 16> Worklist;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  // Returns true if the walk from [End] in [BB] finds a parse point
+  auto start = [&](BasicBlock *BB, BasicBlock::iterator End) {
+    int Res = scan(BB, End);
+    if (Res < 0)
+      Worklist.append(pred_begin(BB), pred_end(BB));
+    return Res == 1;
+  };
+  if (auto *PN = dyn_cast<PHINode>(User)) {
+    // A phi uses its operand at the end of the incoming block.
+    for (unsigned K = 0; K < PN->getNumIncomingValues(); K++)
+      if (PN->getIncomingValue(K) == Def &&
+          start(PN->getIncomingBlock(K), PN->getIncomingBlock(K)->end()))
+        return true;
+  } else if (start(User->getParent(), User->getIterator()))
+    return true;
+  while (!Worklist.empty()) {
+    BasicBlock *BB = Worklist.pop_back_val();
+    if (!Visited.insert(BB).second)
+      continue;
+    switch (scan(BB, BB->end())) {
+    case 1:
+      return true;
+    case 0:
+      break;
+    default:
+      Worklist.append(pred_begin(BB), pred_end(BB));
+    }
+  }
+  return false;
+}
+
+/// Report an error for a GC pointer made by an inttoptr from an integer derived
+/// from llvm.oxcaml.gc.ptrtoint and live across a parse point: it is the
+/// object's address from before a call that may have moved it. The frontend
+/// uses llvm.oxcaml.gc.inttoptr, which the optimizer cannot move across such
+/// calls, so this catches inttoptrs that the optimizer created or moved.
+static void checkNoStaleGCPointersFromIntegers(
+    Function &F, GCStrategy *GC, ArrayRef<CallBase *> ParsePointNeeded) {
+  DenseSet<Instruction *> ParsePoints(ParsePointNeeded.begin(),
+                                      ParsePointNeeded.end());
+  // The integers computed from results of llvm.oxcaml.gc.ptrtoint, through
+  // integer operations
+  SmallPtrSet<Value *, 16> FromGCPtrToInt;
+  SmallVector<Instruction *, 16> Worklist;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I))
+      if (II->getIntrinsicID() == Intrinsic::oxcaml_gc_ptrtoint)
+        Worklist.push_back(II);
+  if (Worklist.empty())
+    return;
+  while (!Worklist.empty()) {
+    Instruction *I = Worklist.pop_back_val();
+    if (!FromGCPtrToInt.insert(I).second)
+      continue;
+    for (Use &U : I->uses()) {
+      auto *User = cast<Instruction>(U.getUser());
+      if (!User->getType()->isIntOrIntVectorTy())
+        continue;
+      if (isa<BinaryOperator>(User) || isa<PHINode>(User) ||
+          isa<FreezeInst>(User) || isa<TruncInst>(User) ||
+          isa<ZExtInst>(User) || isa<SExtInst>(User) ||
+          isa<BitCastInst>(User) ||
+          (isa<SelectInst>(User) && U.getOperandNo() != 0))
+        Worklist.push_back(User);
+    }
+  }
+  auto fromGCPtrToInt = [&](Value *V) { return FromGCPtrToInt.contains(V); };
+  for (Instruction &I : instructions(F)) {
+    if (!isa<IntToPtrInst>(I) || !containsGCPtrType(I.getType(), GC))
+      continue;
+    // Every use of such an integer on the way from llvm.oxcaml.gc.ptrtoint to
+    // the inttoptr
+    SmallVector<std::pair<Instruction *, Instruction *>, 8> Uses;
+    SmallPtrSet<Instruction *, 8> Seen;
+    if (fromGCPtrToInt(I.getOperand(0)))
+      Uses.push_back({cast<Instruction>(I.getOperand(0)), &I});
+    while (!Uses.empty()) {
+      auto [Def, User] = Uses.pop_back_val();
+      if (isLiveAcrossParsePoint(Def, User, ParsePoints)) {
+        F.getContext().emitError(
+            &I, "GC pointer in '" + F.getName() +
+                    "' made from the address of an object before a call that "
+                    "may move it");
+        break;
+      }
+      if (!Seen.insert(Def).second)
+        continue;
+      for (Value *Op : Def->operands())
+        if (fromGCPtrToInt(Op))
+          Uses.push_back({cast<Instruction>(Op), Def});
+    }
+  }
+}
+
+/// For GC strategies without AllowGCPointerCasts (the OxCaml one), fold pointer
+/// instructions with constant operands (e.g. an inttoptr of an immediate, or
+/// llvm.oxcaml.gc.inttoptr of one after mem2reg) to constants, which are not
+/// live values of statepoints. Otherwise, such an instruction live into the
+/// landing pad of an invoke statepoint would be recorded as a constant, while
+/// the landing pad reads it from a copy that SelectionDAG may schedule after
+/// the call, which the exceptional path skips.
+static bool foldConstantGCPointers(Function &F) {
+  const DataLayout &DL = F.getDataLayout();
+  bool Changed = false;
+  for (Instruction &I : llvm::make_early_inc_range(instructions(F))) {
+    if (!isa<PointerType>(I.getType()))
+      continue;
+    Constant *C = nullptr;
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::oxcaml_gc_inttoptr)
+        if (auto *Op = dyn_cast<Constant>(II->getArgOperand(0)))
+          C = ConstantExpr::getIntToPtr(Op, II->getType());
+    } else if ((isa<CastInst>(I) || isa<GetElementPtrInst>(I)) &&
+               all_of(I.operands(), [](Value *Op) { return isa<Constant>(Op); }))
+      C = ConstantFoldInstruction(&I, DL);
+    if (!C)
+      continue;
+    I.replaceAllUsesWith(C);
+    I.eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
+/// Lower llvm.oxcaml.gc.ptrtoint and llvm.oxcaml.gc.inttoptr, once statepoints
+/// are explicit: a ptrtoint of a relocated pointer is a different value from
+/// one of the original, and the result of an inttoptr live across a statepoint
+/// is relocated.
+static bool lowerOxCamlGCCasts(Function &F) {
+  bool Changed = false;
+  for (Instruction &I : llvm::make_early_inc_range(instructions(F))) {
+    auto *II = dyn_cast<IntrinsicInst>(&I);
+    if (!II)
+      continue;
+    Instruction::CastOps Op;
+    if (II->getIntrinsicID() == Intrinsic::oxcaml_gc_ptrtoint)
+      Op = Instruction::PtrToInt;
+    else if (II->getIntrinsicID() == Intrinsic::oxcaml_gc_inttoptr)
+      Op = Instruction::IntToPtr;
+    else
+      continue;
+    // A constant operand gives a constant (see foldConstantGCPointers)
+    Value *Arg = II->getArgOperand(0);
+    Value *Cast;
+    if (auto *C = dyn_cast<Constant>(Arg))
+      Cast = ConstantExpr::getCast(Op, C, II->getType());
+    else {
+      Cast = CastInst::Create(Op, Arg, II->getType(), "", II->getIterator());
+      Cast->takeName(II);
+    }
+    II->replaceAllUsesWith(Cast);
+    II->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
 }
 
 /// Returns true if [Def] may be live across a parse point: conservatively,
@@ -3445,6 +3660,10 @@ bool RewriteStatepointsForGC::runOnFunction(Function &F, DominatorTree &DT,
     std::unique_ptr<GCStrategy> GC = findGCStrategy(F);
     if (!GC->allowGCPointersInAllocas())
       checkNoGCPointersInAllocas(F, GC.get());
+    if (!GC->allowGCPointerCasts()) {
+      checkNoGCPointerCasts(F, GC.get(), ParsePointNeeded);
+      checkNoStaleGCPointersFromIntegers(F, GC.get(), ParsePointNeeded);
+    }
     MadeChange |=
         splitGCAggregateLiveRanges(F, DT, GC.get(), ParsePointNeeded);
   }

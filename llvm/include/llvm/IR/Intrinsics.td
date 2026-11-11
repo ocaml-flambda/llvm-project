@@ -1737,6 +1737,23 @@ def int_experimental_gc_get_pointer_offset : DefaultAttrsIntrinsic<
     [llvm_i64_ty], [llvm_anyptr_ty],
     [IntrNoMem, ReadNone<ArgIndex<0>>, NoCapture<ArgIndex<0>>]>;
 
+// The address of an OxCaml GC pointer. It changes when the GC moves the
+// object, i.e. at calls that write inaccessible memory, so this only reads
+// inaccessible memory: the optimizer cannot move it across such calls.
+// RewriteStatepointsForGC lowers it to a ptrtoint.
+def int_oxcaml_gc_ptrtoint
+    : DefaultAttrsIntrinsic<[llvm_i64_ty], [LLVMQualPointerType<1>],
+                            [IntrInaccessibleMemOnly, IntrReadMem]>;
+
+// An OxCaml GC pointer made from an address, e.g. from the result of
+// llvm.oxcaml.gc.ptrtoint. Like llvm.oxcaml.gc.ptrtoint, it only reads
+// inaccessible memory, so the optimizer cannot move it across calls that may
+// move the object. RewriteStatepointsForGC treats its result as a base, and
+// lowers it to an inttoptr.
+def int_oxcaml_gc_inttoptr
+    : DefaultAttrsIntrinsic<[LLVMQualPointerType<1>], [llvm_i64_ty],
+                            [IntrInaccessibleMemOnly, IntrReadMem]>;
+
 //===------------------------ Coroutine Intrinsics ---------------===//
 // These are documented in docs/Coroutines.rst
 

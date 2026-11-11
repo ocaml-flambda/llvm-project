@@ -1,0 +1,17 @@
+; RUN: opt -passes=rewrite-statepoints-for-gc -S < %s | not --crash llc -mtriple=x86_64-unknown-linux-gnu 2>&1 | FileCheck %s
+
+; Frametables describe frames of a static size.
+
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128-ni:1"
+
+declare oxcamlcc { { i64, i64 }, {} } @callee(i64, i64, ptr)
+
+; CHECK: [OxCaml] frametables cannot describe the statepoints of 'dynamic', whose stack pointer moves
+define oxcamlcc { { i64, i64 }, {} } @dynamic(i64 %ds, i64 %alloc, i64 %n) "frame-pointer"="all" gc "oxcaml" {
+  %buf = alloca i8, i64 %n
+  %r = call oxcamlcc { { i64, i64 }, {} } @callee(i64 %ds, i64 %alloc, ptr %buf) "statepoint-id"="0"
+  ret { { i64, i64 }, {} } %r
+}
+
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"oxcaml_module", !"test"}

@@ -89,6 +89,13 @@ protected:
                                         /// error for GC pointers held in
                                         /// allocas, which it does not track.
 
+  bool AllowGCPointerCasts = true; /// If UseRS4GC is set and this is not,
+                                   /// RewriteStatepointsForGC reports an
+                                   /// error for casts of GC pointers to
+                                   /// integers or non-GC pointers, which the
+                                   /// optimizer may reuse after the GC moved
+                                   /// the object.
+
   bool CalleeOwnsArguments = false; /// If UseRS4GC is set and this is set,
                                     /// GC pointers passed to a call that may
                                     /// collect are not live across it unless
@@ -136,6 +143,10 @@ public:
   /// Returns false if GC pointers must never be held in allocas when
   /// RewriteStatepointsForGC runs.
   bool allowGCPointersInAllocas() const { return AllowGCPointersInAllocas; }
+
+  /// Returns false if GC pointers must never be cast to integers or non-GC
+  /// pointers when RewriteStatepointsForGC runs.
+  bool allowGCPointerCasts() const { return AllowGCPointerCasts; }
 
   /// Returns true if the arguments of a call that may collect are only live
   /// across it if they are used after it.

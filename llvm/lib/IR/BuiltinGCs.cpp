@@ -43,6 +43,37 @@ public:
   }
 };
 
+/// The GC strategy of OxCaml. Uses statepoints, and a custom printer that
+/// emits frametables in the format the OxCaml runtime expects.
+///
+/// GC managed pointers live in addrspace(1), which frontends must mark as
+/// non-integral in the datalayout ("ni:1") so that the optimizer never
+/// converts them to integers and back.
+/// FIXME: LLVM 22 split "non-integral" into finer-grained properties. On a
+/// rebase onto LLVM >= 22, use "pu1" (unstable representation) instead.
+class OxCamlGC : public GCStrategy {
+public:
+  OxCamlGC() {
+    UseStatepoints = true;
+    UseRS4GC = true;
+    NeededSafePoints = false;
+    UsesMetadata = true; // For the custom frametable printer.
+    // GC pointers in memory would not be relocated.
+    AllowGCPointersInAllocas = false;
+    // Frametables can only describe pointers to the start of objects.
+    SupportsDerivedPointers = false;
+    // Addresses of GC pointers are taken with llvm.oxcaml.gc.ptrtoint.
+    AllowGCPointerCasts = false;
+    // Callees root their own arguments, like OCaml functions do.
+    CalleeOwnsArguments = true;
+  }
+
+  std::optional<bool> isGCManagedPointer(const Type *Ty) const override {
+    const PointerType *PT = cast<PointerType>(Ty);
+    return PT->getAddressSpace() == 1;
+  }
+};
+
 /// A GC strategy for uncooperative targets.  This implements lowering for the
 /// llvm.gc* intrinsics for targets that do not natively support them (which
 /// includes the C backend). Note that the code generated is not quite as
@@ -127,6 +158,7 @@ static GCRegistry::Add<ShadowStackGC>
 static GCRegistry::Add<StatepointGC> D("statepoint-example",
                                        "an example strategy for statepoint");
 static GCRegistry::Add<CoreCLRGC> E("coreclr", "CoreCLR-compatible GC");
+static GCRegistry::Add<OxCamlGC> F("oxcaml", "OxCaml-compatible GC");
 
 // Provide hook to ensure the containing library is fully loaded.
 void llvm::linkAllBuiltinGCs() {}

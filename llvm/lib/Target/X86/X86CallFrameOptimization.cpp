@@ -149,6 +149,12 @@ bool X86CallFrameOptimization::isLegal(MachineFunction &MF) {
   if (STI->isTargetWin64())
     return false;
 
+  // OxCaml frame descriptors give the size of the frame at each call, which
+  // pushing the arguments of calls would change.
+  const Function &F = MF.getFunction();
+  if (F.hasGC() && F.getGC() == "oxcaml")
+    return false;
+
   // You would expect straight-line code between call-frame setup and
   // call-frame destroy. You would be wrong. There are circumstances (e.g.
   // CMOV_GR8 expansion of a select that feeds a function call!) where we can

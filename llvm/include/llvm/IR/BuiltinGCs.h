@@ -30,6 +30,9 @@ LLVM_ABI void linkOcamlGCPrinter();
 /// Creates an erlang-compatible metadata printer.
 LLVM_ABI void linkErlangGCPrinter();
 
+/// Creates an OxCaml frametable printer.
+LLVM_ABI void linkOxCamlGCPrinter();
+
 } // namespace llvm
 
 #endif // LLVM_IR_BUILTINGCS_H
