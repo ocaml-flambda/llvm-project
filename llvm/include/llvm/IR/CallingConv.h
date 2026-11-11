@@ -284,6 +284,19 @@ namespace CallingConv {
     RISCV_VLSCall_32768 = 122,
     RISCV_VLSCall_65536 = 123,
 
+    /// Calling conventions used by OxCaml. These use IDs far from the upstream
+    /// ones to avoid clashes on rebases.
+    /// Normal OxCaml functions. Every register is caller-saved, except RBP
+    /// when frame pointers are enabled.
+    OxCaml = 900,
+    /// [caml_c_call], which wraps C calls that may allocate.
+    OxCaml_C_Call = 901,
+    /// [caml_c_call_stack_args], which also copies arguments passed on the
+    /// stack.
+    OxCaml_C_Call_StackArgs = 902,
+    /// [caml_call_gc] and [caml_call_local_realloc].
+    OxCaml_Alloc = 903,
+
     /// The highest possible ID. Must be some 2^k - 1.
     MaxID = 1023
   };

@@ -405,5 +405,23 @@ static bool CC_X86_32_I128_FP128(unsigned &ValNo, MVT &ValVT, MVT &LocVT,
   return true;
 }
 
+/// OxCaml passes 32- and 64-byte vectors on the stack at offsets that are
+/// multiples of their size, like the native OxCaml backend, which accesses them
+/// with unaligned moves. The stack itself is only 16-byte aligned (OxCaml
+/// functions don't realign it), so the slots are 16-byte aligned objects.
+static bool CC_X86_64_OxCaml_WideVectorOnStack(unsigned &ValNo, MVT &ValVT,
+                                               MVT &LocVT,
+                                               CCValAssign::LocInfo &LocInfo,
+                                               ISD::ArgFlagsTy &ArgFlags,
+                                               CCState &State) {
+  uint64_t Size = ValVT.getStoreSize();
+  uint64_t Offset = State.getStackSize();
+  if (uint64_t Pad = alignTo(Offset, Size) - Offset)
+    State.AllocateStack(Pad, Align(1));
+  int64_t Slot = State.AllocateStack(Size, Align(16));
+  State.addLoc(CCValAssign::getMem(ValNo, ValVT, Slot, LocVT, LocInfo));
+  return true;
+}
+
 // Provides entry points of CC_X86 and RetCC_X86.
 #include "X86GenCallingConv.inc"

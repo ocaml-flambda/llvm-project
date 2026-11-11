@@ -680,6 +680,10 @@ lltok::Kind LLLexer::LexIdentifier() {
   KEYWORD(amdgpu_kernel);
   KEYWORD(amdgpu_gfx);
   KEYWORD(tailcc);
+  KEYWORD(oxcamlcc);
+  KEYWORD(oxcaml_ccc);
+  KEYWORD(oxcaml_c_stackcc);
+  KEYWORD(oxcaml_alloccc);
   KEYWORD(m68k_rtdcc);
   KEYWORD(graalcc);
   KEYWORD(riscv_vector_cc);

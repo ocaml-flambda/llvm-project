@@ -467,7 +467,40 @@ def RetCC_X86_32 : CallingConv<[
   CCDelegateTo<RetCC_X86_32_C>
 ]>;
 
+// OxCaml calling conventions. The runtime registers (R14: domain state, R15:
+// allocation pointer) are threaded through every call and return as the first
+// two integer values, which pins them to their registers at calls.
+// See backend/amd64/proc.ml in oxcaml for the register assignment.
+def RetCC_X86_64_OxCaml : CallingConv<[
+  CCIfType<[i8, i16, i32], CCPromoteToType<i64>>,
+  CCIfType<[i64], CCAssignToReg<[R14, R15, RAX, RBX, RDI, RSI, RDX, RCX, R8,
+                                 R9, R12, R13]>>,
+  // Floats and vectors of all widths are assigned the XMM/YMM/ZMM registers
+  // in order, sharing their indices. Like in the native backend
+  // ([ocaml_float_registers] in the OxCaml compiler's backend/amd64/proc.ml),
+  // only the first 10 are used.
+  CCIfType<[f32, f64, v16i8, v8i16, v4i32, v2i64, v8f16, v8bf16, v4f32, v2f64],
+           CCAssignToReg<[XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+                          XMM8, XMM9]>>,
+  CCIfType<[v32i8, v16i16, v8i32, v4i64, v16f16, v16bf16, v8f32, v4f64],
+           CCIfSubtarget<"hasAVX()",
+           CCAssignToReg<[YMM0, YMM1, YMM2, YMM3, YMM4, YMM5, YMM6, YMM7,
+                          YMM8, YMM9]>>>,
+  CCIfType<[v64i8, v32i16, v16i32, v8i64, v32f16, v32bf16, v16f32, v8f64],
+           CCIfSubtarget<"hasAVX512()",
+           CCAssignToReg<[ZMM0, ZMM1, ZMM2, ZMM3, ZMM4, ZMM5, ZMM6, ZMM7,
+                          ZMM8, ZMM9]>>>
+]>;
+
+// [caml_c_call] and [caml_c_call_stack_args] return the runtime registers
+// first, then follow the C convention.
+def RetCC_X86_64_OxCaml_C_Call : CallingConv<[
+  CCIfType<[i64], CCAssignToReg<[R14, R15]>>,
+  CCDelegateTo<RetCC_X86_64_C>
+]>;
+
 // This is the root return-value convention for the X86-64 backend.
+
 def RetCC_X86_64 : CallingConv<[
   // HiPE uses RetCC_X86_64_HiPE
   CCIfCC<"CallingConv::HiPE", CCDelegateTo<RetCC_X86_64_HiPE>>,
@@ -478,6 +511,15 @@ def RetCC_X86_64 : CallingConv<[
   // Handle Swift calls.
   CCIfCC<"CallingConv::Swift", CCDelegateTo<RetCC_X86_64_Swift>>,
   CCIfCC<"CallingConv::SwiftTail", CCDelegateTo<RetCC_X86_64_Swift>>,
+
+  // OxCaml calling conventions. [OxCaml_Alloc] passes nothing but the
+  // runtime registers, so it can share the OxCaml convention.
+  CCIfCC<"CallingConv::OxCaml", CCDelegateTo<RetCC_X86_64_OxCaml>>,
+  CCIfCC<"CallingConv::OxCaml_Alloc", CCDelegateTo<RetCC_X86_64_OxCaml>>,
+  CCIfCC<"CallingConv::OxCaml_C_Call",
+         CCDelegateTo<RetCC_X86_64_OxCaml_C_Call>>,
+  CCIfCC<"CallingConv::OxCaml_C_Call_StackArgs",
+         CCDelegateTo<RetCC_X86_64_OxCaml_C_Call>>,
 
   // Handle explicit CC selection
   CCIfCC<"CallingConv::Win64", CCDelegateTo<RetCC_X86_Win64_C>>,
@@ -687,6 +729,50 @@ def CC_X86_Win64_VectorCall : CallingConv<[
   CCDelegateTo<CC_X86_Win64_C>
 ]>;
 
+
+def CC_X86_64_OxCaml : CallingConv<[
+  CCIfType<[i8, i16, i32], CCPromoteToType<i64>>,
+  CCIfType<[i64], CCAssignToReg<[R14, R15, RAX, RBX, RDI, RSI, RDX, RCX, R8,
+                                 R9, R12, R13]>>,
+  // Floats and vectors of all widths are assigned the XMM/YMM/ZMM registers
+  // in order, sharing their indices. Like in the native backend
+  // ([ocaml_float_registers] in the OxCaml compiler's backend/amd64/proc.ml),
+  // only the first 10 are used.
+  CCIfType<[f32, f64, v16i8, v8i16, v4i32, v2i64, v8f16, v8bf16, v4f32, v2f64],
+           CCAssignToReg<[XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+                          XMM8, XMM9]>>,
+  CCIfType<[v32i8, v16i16, v8i32, v4i64, v16f16, v16bf16, v8f32, v4f64],
+           CCIfSubtarget<"hasAVX()",
+           CCAssignToReg<[YMM0, YMM1, YMM2, YMM3, YMM4, YMM5, YMM6, YMM7,
+                          YMM8, YMM9]>>>,
+  CCIfType<[v64i8, v32i16, v16i32, v8i64, v32f16, v32bf16, v16f32, v8f64],
+           CCIfSubtarget<"hasAVX512()",
+           CCAssignToReg<[ZMM0, ZMM1, ZMM2, ZMM3, ZMM4, ZMM5, ZMM6, ZMM7,
+                          ZMM8, ZMM9]>>>,
+  // The other arguments go on the stack, in slots aligned like those of the
+  // native backend, which are the same as the C convention's. The stack is
+  // only 16-byte aligned, so wider vectors get slots at offsets that are
+  // multiples of their size, but are accessed as 16-byte aligned.
+  CCIfType<[i64, f32, f64], CCAssignToStack<8, 8>>,
+  CCIfType<[v16i8, v8i16, v4i32, v2i64, v8f16, v8bf16, v4f32, v2f64],
+           CCAssignToStack<16, 16>>,
+  CCIfType<[v32i8, v16i16, v8i32, v4i64, v16f16, v16bf16, v8f32, v4f64,
+            v64i8, v32i16, v16i32, v8i64, v32f16, v32bf16, v16f32, v8f64],
+           CCCustom<"CC_X86_64_OxCaml_WideVectorOnStack">>
+]>;
+
+// [caml_c_call]: RAX holds the address of the C function to call.
+def CC_X86_64_OxCaml_C_Call : CallingConv<[
+  CCIfType<[i64], CCAssignToReg<[R14, R15, RAX]>>,
+  CCDelegateTo<CC_X86_64_C>
+]>;
+
+// [caml_c_call_stack_args]: RAX holds the address of the C function, and
+// [R13, R12) delimit the arguments passed on the stack.
+def CC_X86_64_OxCaml_C_Call_StackArgs : CallingConv<[
+  CCIfType<[i64], CCAssignToReg<[R14, R15, RAX, R13, R12]>>,
+  CCDelegateTo<CC_X86_64_C>
+]>;
 
 def CC_X86_64_GHC : CallingConv<[
   // Promote i8/i16/i32 arguments to i64.
@@ -1092,6 +1178,11 @@ def CC_X86_64 : CallingConv<[
   CCIfCC<"CallingConv::X86_RegCall", CCDelegateTo<CC_X86_SysV64_RegCall>>,
   CCIfCC<"CallingConv::PreserveNone", CCDelegateTo<CC_X86_64_Preserve_None>>,
   CCIfCC<"CallingConv::X86_INTR", CCCustom<"CC_X86_Intr">>,
+  CCIfCC<"CallingConv::OxCaml", CCDelegateTo<CC_X86_64_OxCaml>>,
+  CCIfCC<"CallingConv::OxCaml_Alloc", CCDelegateTo<CC_X86_64_OxCaml>>,
+  CCIfCC<"CallingConv::OxCaml_C_Call", CCDelegateTo<CC_X86_64_OxCaml_C_Call>>,
+  CCIfCC<"CallingConv::OxCaml_C_Call_StackArgs",
+         CCDelegateTo<CC_X86_64_OxCaml_C_Call_StackArgs>>,
 
   // Mingw64 and native Win64 use Win64 CC
   CCIfSubtarget<"isTargetWin64()", CCDelegateTo<CC_X86_Win64_C>>,
@@ -1223,3 +1314,15 @@ def CSR_SysV64_RegCall_NoSSE : CalleeSavedRegs<(add RBX, RBP,
                                                (sequence "R%u", 12, 15))>;
 def CSR_SysV64_RegCall       : CalleeSavedRegs<(add CSR_SysV64_RegCall_NoSSE,               
                                                (sequence "XMM%u", 8, 15))>;
+
+// OxCaml: nothing is callee-saved, except RBP when frame pointers are enabled.
+def CSR_64_OxCaml_FP : CalleeSavedRegs<(add RBP)>;
+def CSR_64_OxCaml_NoFP : CalleeSavedRegs<(add)>;
+// R14 and R15 are returned by these, so they are not callee-saved.
+def CSR_64_OxCaml_C_Call : CalleeSavedRegs<(sub CSR_64, R14, R15)>;
+def CSR_64_OxCaml_C_Call_StackArgs
+    : CalleeSavedRegs<(sub CSR_64, R14, R15, R13, R12)>;
+// [caml_call_gc] preserves everything except R10, R11 and the runtime
+// registers (see [Proc.destroyed_at_alloc_or_poll] in oxcaml).
+def CSR_64_OxCaml_Alloc : CalleeSavedRegs<(sub CSR_64_AllRegs, R10, R11, R14,
+                                               R15)>;

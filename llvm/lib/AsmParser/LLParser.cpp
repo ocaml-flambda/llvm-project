@@ -2198,6 +2198,10 @@ void LLParser::parseOptionalDLLStorageClass(unsigned &Res) {
 ///   ::= 'amdgpu_cs_chain_preserve'
 ///   ::= 'amdgpu_kernel'
 ///   ::= 'tailcc'
+///   ::= 'oxcamlcc'
+///   ::= 'oxcaml_ccc'
+///   ::= 'oxcaml_c_stackcc'
+///   ::= 'oxcaml_alloccc'
 ///   ::= 'm68k_rtdcc'
 ///   ::= 'graalcc'
 ///   ::= 'riscv_vector_cc'
@@ -2273,6 +2277,12 @@ bool LLParser::parseOptionalCallingConv(unsigned &CC) {
     break;
   case lltok::kw_amdgpu_kernel:  CC = CallingConv::AMDGPU_KERNEL; break;
   case lltok::kw_tailcc:         CC = CallingConv::Tail; break;
+  case lltok::kw_oxcamlcc:       CC = CallingConv::OxCaml; break;
+  case lltok::kw_oxcaml_ccc:     CC = CallingConv::OxCaml_C_Call; break;
+  case lltok::kw_oxcaml_c_stackcc:
+    CC = CallingConv::OxCaml_C_Call_StackArgs;
+    break;
+  case lltok::kw_oxcaml_alloccc: CC = CallingConv::OxCaml_Alloc; break;
   case lltok::kw_m68k_rtdcc:     CC = CallingConv::M68k_RTD; break;
   case lltok::kw_graalcc:        CC = CallingConv::GRAAL; break;
   case lltok::kw_riscv_vector_cc:
