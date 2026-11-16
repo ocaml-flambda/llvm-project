@@ -377,8 +377,11 @@ Instruction *MemCpyOptPass::tryMergingIntoMemset(Instruction *StartInst,
       MemInsertPoint = CurrentAcc;
 
     // Calls that only access inaccessible memory do not block merging
-    // accessible stores.
+    // accessible stores. A musttail call does, since the memset would be
+    // inserted between it and the return.
     if (auto *CB = dyn_cast<CallBase>(BI)) {
+      if (CB->isMustTailCall())
+        break;
       if (CB->onlyAccessesInaccessibleMemory())
         continue;
     }
