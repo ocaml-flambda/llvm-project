@@ -1,0 +1,41 @@
+# RUN: llc -mtriple=x86_64-- -run-pass=regallocfast -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=x86_64-- -passes=regallocfast %s -o - | FileCheck %s
+
+# %0 is used only in %bb.2, before its def there, so the def is live-out
+# around the loop %bb.1 -> %bb.2 -> %bb.1 and must be spilled, even though
+# %bb.2 is not its own successor and is allocated before %bb.3, which
+# defines the initial value.
+
+---
+name:            loop_live_out
+tracksRegLiveness: true
+body:             |
+  ; CHECK-LABEL: name: loop_live_out
+  ; CHECK:       bb.2:
+  ; CHECK:         $rax = MOV64rm %stack.0, 1, $noreg, 0, $noreg :: (load (s64) from %stack.0)
+  ; CHECK-NEXT:    CMP64ri32 renamable $rax, 50, implicit-def $eflags
+  ; CHECK-NEXT:    renamable $rax = LEA64r renamable $rax, 1, $noreg, -10, $noreg
+  ; CHECK-NEXT:    MOV64mr %stack.0, 1, $noreg, 0, $noreg, killed $rax :: (store (s64) into %stack.0)
+  ; CHECK-NEXT:    JCC_1 %bb.1, 7, implicit killed $eflags
+  bb.0:
+    JMP_1 %bb.3
+
+  bb.1:
+    JMP_1 %bb.2
+
+  bb.2:
+    successors: %bb.1, %bb.4
+
+    CMP64ri32 %0:gr64, 50, implicit-def $eflags
+    %1:gr64 = LEA64r %0:gr64, 1, $noreg, -10, $noreg
+    %0:gr64 = COPY %1
+    JCC_1 %bb.1, 7, implicit killed $eflags
+    JMP_1 %bb.4
+
+  bb.3:
+    %0:gr64 = MOV32ri64 61
+    JMP_1 %bb.1
+
+  bb.4:
+    RET 0
+...

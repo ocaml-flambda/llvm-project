@@ -238,10 +238,6 @@ private:
     /// (e.g., setting up a call parameter).
     regPreAssigned,
 
-    /// Used temporarily in reloadAtBegin() to mark register units that are
-    /// live-in to the basic block.
-    regLiveIn,
-
     /// A register state may also be a virtual register number, indication
     /// that the physical register is currently allocated to a virtual
     /// register. In that case, LiveVirtRegs contains the inverse mapping.
@@ -531,6 +527,15 @@ bool RegAllocFastImpl::mayLiveOut(Register VirtReg) {
       MayLiveAcrossBlocks.set(VirtReg.virtRegIndex());
       return true;
     }
+  } else {
+    // This block may still loop back to itself through other blocks, so find
+    // the first def in MBB as well: a use that does not come after it may read
+    // the value of a def in MBB from the previous iteration.
+    for (const MachineInstr &DefInst : MRI->def_instructions(VirtReg)) {
+      if (DefInst.getParent() == MBB &&
+          (!SelfLoopDef || dominates(PosIndexes, DefInst, *SelfLoopDef)))
+        SelfLoopDef = &DefInst;
+    }
   }
 
   // See if the first \p Limit uses of the register are all in the current
@@ -546,11 +551,12 @@ bool RegAllocFastImpl::mayLiveOut(Register VirtReg) {
 
     if (SelfLoopDef) {
       // Try to handle some simple cases to avoid spilling and reloading every
-      // value inside a self looping block.
+      // value inside a looping block.
       if (SelfLoopDef == &UseInst ||
           !dominates(PosIndexes, *SelfLoopDef, UseInst)) {
         MayLiveAcrossBlocks.set(VirtReg.virtRegIndex());
-        return true;
+        // Cannot be live-out if there are no successors.
+        return !MBB->succ_empty();
       }
     }
   }
@@ -684,13 +690,6 @@ void RegAllocFastImpl::reloadAtBegin(MachineBasicBlock &MBB) {
   if (LiveVirtRegs.empty())
     return;
 
-  for (MachineBasicBlock::RegisterMaskPair P : MBB.liveins()) {
-    MCRegister Reg = P.PhysReg;
-    // Set state to live-in. This possibly overrides mappings to virtual
-    // registers but we don't care anymore at this point.
-    setPhysRegState(Reg, regLiveIn);
-  }
-
   SmallSet<Register, 2> PrologLiveIns;
 
   // The LiveRegMap is keyed by an unsigned (the virtreg number), so the order
@@ -699,11 +698,11 @@ void RegAllocFastImpl::reloadAtBegin(MachineBasicBlock &MBB) {
       getMBBBeginInsertionPoint(MBB, PrologLiveIns);
   for (const LiveReg &LR : LiveVirtRegs) {
     MCPhysReg PhysReg = LR.PhysReg;
+    // A virtual register live into the block is in its stack slot, so reload
+    // it even if its register is live-in: a live-in register that the block
+    // uses is pre-assigned, so the live-in value is unused (e.g. the
+    // exception pointer of a landing pad that ignores it).
     if (PhysReg == 0 || LR.Error)
-      continue;
-
-    MCRegUnit FirstUnit = *TRI->regunits(PhysReg).begin();
-    if (RegUnitStates[FirstUnit] == regLiveIn)
       continue;
 
     assert((&MBB != &MBB.getParent()->front() || IgnoreMissingDefs) &&
@@ -1293,8 +1292,6 @@ void RegAllocFastImpl::dumpState() const {
     case regPreAssigned:
       dbgs() << " " << printRegUnit(Unit, TRI) << "[P]";
       break;
-    case regLiveIn:
-      llvm_unreachable("Should not have regLiveIn in map");
     default: {
       dbgs() << ' ' << printRegUnit(Unit, TRI) << '=' << printReg(VirtReg);
       LiveRegMap::const_iterator I = findLiveVirtReg(VirtReg);
