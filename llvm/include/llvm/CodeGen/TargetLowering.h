@@ -2070,6 +2070,27 @@ public:
     return Register();
   }
 
+  /// If a physical register, this returns the register that receives a
+  /// context value on entry to a landing pad, which the landing pad returns
+  /// as a third value if it has one. Only the OxCaml personality has such a
+  /// register: handlers receive the domain state pointer, which is not
+  /// always the one from before the invoke.
+  virtual Register
+  getExceptionContextRegister(const Constant *PersonalityFn) const {
+    return Register();
+  }
+
+  /// For the OxCaml personality: lower the trap bundle of an invoke that
+  /// unwinds to the landing pad \p Pad. This stores the address of \p Pad
+  /// into the trap block \p Trap before the invoke, and marks \p Pad as an
+  /// entry point of raises to \p Trap, where the stack and frame pointers
+  /// must be restored from the position of \p Trap.
+  virtual SDValue lowerOxCamlTrap(SDValue Chain, const SDLoc &DL,
+                                  SelectionDAG &DAG, SDValue Trap,
+                                  MachineBasicBlock *Pad) const {
+    report_fatal_error("OxCaml exceptions are not supported on this target");
+  }
+
   virtual bool needsFixedCatchObjects() const {
     report_fatal_error("Funclet EH is not implemented for this target");
   }

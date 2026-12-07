@@ -586,6 +586,8 @@ private:
   void visitExtractValue(const ExtractValueInst &I);
   void visitInsertValue(const InsertValueInst &I);
   void visitLandingPad(const LandingPadInst &LP);
+  /// Lower the value of the landing pad of the current block as \p I.
+  void visitLandingPadValue(const Instruction &I);
 
   void visitGetElementPtr(const User &I);
   void visitSelect(const User &I);

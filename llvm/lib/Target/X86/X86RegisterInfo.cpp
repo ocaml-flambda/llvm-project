@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TileShapeInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/MC/MCContext.h"
@@ -304,6 +305,16 @@ X86RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   case CallingConv::GHC:
   case CallingConv::HiPE:
     return CSR_NoRegs_SaveList;
+  case CallingConv::OxCaml:
+    return MF->getTarget().Options.DisableFramePointerElim(*MF)
+               ? CSR_64_OxCaml_FP_SaveList
+               : CSR_64_OxCaml_NoFP_SaveList;
+  case CallingConv::OxCaml_C_Call:
+    return CSR_64_OxCaml_C_Call_SaveList;
+  case CallingConv::OxCaml_C_Call_StackArgs:
+    return CSR_64_OxCaml_C_Call_StackArgs_SaveList;
+  case CallingConv::OxCaml_Alloc:
+    return CSR_64_OxCaml_Alloc_SaveList;
   case CallingConv::AnyReg:
     if (HasAVX)
       return CSR_64_AllRegs_AVX_SaveList;
@@ -433,6 +444,16 @@ X86RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   case CallingConv::GHC:
   case CallingConv::HiPE:
     return CSR_NoRegs_RegMask;
+  case CallingConv::OxCaml:
+    return MF.getTarget().Options.DisableFramePointerElim(MF)
+               ? CSR_64_OxCaml_FP_RegMask
+               : CSR_64_OxCaml_NoFP_RegMask;
+  case CallingConv::OxCaml_C_Call:
+    return CSR_64_OxCaml_C_Call_RegMask;
+  case CallingConv::OxCaml_C_Call_StackArgs:
+    return CSR_64_OxCaml_C_Call_StackArgs_RegMask;
+  case CallingConv::OxCaml_Alloc:
+    return CSR_64_OxCaml_Alloc_RegMask;
   case CallingConv::AnyReg:
     if (HasAVX)
       return CSR_64_AllRegs_AVX_RegMask;
@@ -531,6 +552,16 @@ X86RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
 const uint32_t*
 X86RegisterInfo::getNoPreservedMask() const {
   return CSR_NoRegs_RegMask;
+}
+
+const uint32_t *
+X86RegisterInfo::getCustomEHPadPreservedMask(const MachineFunction &MF) const {
+  // OxCaml raises do not restore any register.
+  const Function &F = MF.getFunction();
+  if (F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::OxCaml)
+    return getNoPreservedMask();
+  return nullptr;
 }
 
 const uint32_t *X86RegisterInfo::getDarwinTLSCallPreservedMask() const {

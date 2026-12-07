@@ -245,6 +245,12 @@ def X86tlsdesc : SDNode<"X86ISD::TLSDESC", SDT_X86TLSADDR,
 def X86ehret : SDNode<"X86ISD::EH_RETURN", SDT_X86EHRET,
                         [SDNPHasChain]>;
 
+def X86oxcaml_raise_notrace
+    : SDNode<"X86ISD::OXCAML_RAISE_NOTRACE",
+             SDTypeProfile<0, 1, [SDTCisVT<0, i64>]>,
+             [SDNPHasChain, SDNPInGlue, SDNPVariadic, SDNPMayLoad, SDNPMayStore,
+              SDNPSideEffect]>;
+
 def X86eh_sjlj_setjmp  : SDNode<"X86ISD::EH_SJLJ_SETJMP",
                                 SDTypeProfile<1, 1, [SDTCisInt<0>,
                                                      SDTCisPtrTy<1>]>,

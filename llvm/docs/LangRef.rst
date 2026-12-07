@@ -14122,6 +14122,38 @@ A ``gc.relocate`` is modeled as a ``readnone`` pure function.  It has no
 side effects since it is just a way to extract information about work
 done during the actual call modeled by the ``gc.statepoint``.
 
+'``llvm.experimental.gc.landingpad.value``' Intrinsic
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Syntax:
+"""""""
+
+::
+
+      declare type
+        @llvm.experimental.gc.landingpad.value(token %landingpad)
+
+Overview:
+"""""""""
+
+``gc.landingpad.value`` returns the value of a landing pad whose ``landingpad``
+instruction has token type. ``gc.relocate`` on the exceptional path of an
+invoked ``gc.statepoint`` takes the ``landingpad`` as its token, so
+:ref:`RewriteStatepointsForGC` turns ``landingpad`` instructions returning
+other types into token ones followed by a ``gc.landingpad.value``.
+
+Operands:
+"""""""""
+
+The first and only argument is the ``landingpad`` of the block containing the
+``gc.landingpad.value``.
+
+Semantics:
+""""""""""
+
+The ``gc.landingpad.value`` returns what the ``landingpad`` would have if it
+had the type of the ``gc.landingpad.value``.
+
 .. _gc.get.pointer.base:
 
 '``llvm.experimental.gc.get.pointer.base``' Intrinsic

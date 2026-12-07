@@ -10,6 +10,7 @@
 #define LLVM_IR_EHPERSONALITIES_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Compiler.h"
 
@@ -35,7 +36,15 @@ enum class EHPersonality {
   Wasm_CXX,
   XL_CXX,
   ZOS_CXX,
+  /// OxCaml. Exceptions are raised by jumping to the handler address stored
+  /// in the innermost trap block, a linked list of which lives on the stack.
+  /// There is no unwinder and no exception table.
+  OxCaml,
 };
+
+/// Operand bundle of invokes in functions with the OxCaml personality, naming
+/// the trap block of the innermost exception handler.
+inline constexpr StringLiteral OxCamlTrapBundleTag = "oxcaml-trap";
 
 /// See if the given exception handling personality function is one
 /// that we understand.  If so, return a description of it; otherwise return

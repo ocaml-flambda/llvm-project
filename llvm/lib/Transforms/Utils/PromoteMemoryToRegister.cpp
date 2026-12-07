@@ -461,7 +461,8 @@ private:
 
   void ComputeLiveInBlocks(AllocaInst *AI, AllocaInfo &Info,
                            const SmallPtrSetImpl<BasicBlock *> &DefBlocks,
-                           SmallPtrSetImpl<BasicBlock *> &LiveInBlocks);
+                           SmallPtrSetImpl<BasicBlock *> &LiveInBlocks,
+                           LargeBlockInfo &LBI);
   void RenamePass(BasicBlock *BB, BasicBlock *Pred);
   bool QueuePhiNode(BasicBlock *BB, unsigned AllocaIdx, unsigned &Version);
 
@@ -870,7 +871,7 @@ void PromoteMem2Reg::run() {
     // Determine which blocks the value is live in.  These are blocks which lead
     // to uses.
     SmallPtrSet<BasicBlock *, 32> LiveInBlocks;
-    ComputeLiveInBlocks(AI, Info, DefBlocks, LiveInBlocks);
+    ComputeLiveInBlocks(AI, Info, DefBlocks, LiveInBlocks, LBI);
 
     // At this point, we're committed to promoting the alloca using IDF's, and
     // the standard SSA construction algorithm.  Determine which blocks need phi
@@ -1040,7 +1041,7 @@ void PromoteMem2Reg::run() {
 void PromoteMem2Reg::ComputeLiveInBlocks(
     AllocaInst *AI, AllocaInfo &Info,
     const SmallPtrSetImpl<BasicBlock *> &DefBlocks,
-    SmallPtrSetImpl<BasicBlock *> &LiveInBlocks) {
+    SmallPtrSetImpl<BasicBlock *> &LiveInBlocks, LargeBlockInfo &LBI) {
   // To determine liveness, we must iterate through the predecessors of blocks
   // where the def is live.  Blocks are added to the worklist if we need to
   // check their predecessors.  Start with all the using blocks.
@@ -1050,33 +1051,38 @@ void PromoteMem2Reg::ComputeLiveInBlocks(
   // If any of the using blocks is also a definition block, check to see if the
   // definition occurs before or after the use.  If it happens before the use,
   // the value isn't really live-in.
-  for (unsigned i = 0, e = LiveInBlockWorklist.size(); i != e; ++i) {
-    BasicBlock *BB = LiveInBlockWorklist[i];
-    if (!DefBlocks.count(BB))
-      continue;
+  SmallPtrSet<BasicBlock *, 16> UseAndDefBlocks;
+  for (BasicBlock *BB : LiveInBlockWorklist)
+    if (DefBlocks.count(BB))
+      UseAndDefBlocks.insert(BB);
 
-    // Okay, this is a block that both uses and defines the value.  If the first
-    // reference to the alloca is a def (store), then we know it isn't live-in.
-    for (BasicBlock::iterator I = BB->begin();; ++I) {
-      if (StoreInst *SI = dyn_cast<StoreInst>(I)) {
-        if (SI->getOperand(1) != AI)
-          continue;
-
-        // We found a store to the alloca before a load.  The alloca is not
-        // actually live-in here.
-        LiveInBlockWorklist[i] = LiveInBlockWorklist.back();
-        LiveInBlockWorklist.pop_back();
-        --i;
-        --e;
-        break;
-      }
-
-      if (LoadInst *LI = dyn_cast<LoadInst>(I))
-        // Okay, we found a load before a store to the alloca.  It is actually
-        // live into this block.
-        if (LI->getOperand(0) == AI)
-          break;
+  if (!UseAndDefBlocks.empty()) {
+    // Find the first reference to the alloca in each of these blocks with one
+    // pass over its users, ordered with the instruction numbering of LBI.
+    // Scanning each block from its start made promotion quadratic for many
+    // allocas used in one large block.
+    //
+    // For each block, the index of the first reference, and whether it is a
+    // def (store).
+    DenseMap<BasicBlock *, std::pair<unsigned, bool>> FirstRefs;
+    for (User *U : AI->users()) {
+      auto *UI = cast<Instruction>(U);
+      BasicBlock *BB = UI->getParent();
+      if (!UseAndDefBlocks.count(BB))
+        continue;
+      unsigned Idx = LBI.getInstructionIndex(UI);
+      bool IsDef = isa<StoreInst>(UI);
+      auto [It, Inserted] = FirstRefs.try_emplace(BB, Idx, IsDef);
+      if (!Inserted && Idx < It->second.first)
+        It->second = {Idx, IsDef};
     }
+
+    // If the first reference to the alloca in a block is a def, then we know
+    // it isn't live-in.
+    erase_if(LiveInBlockWorklist, [&](BasicBlock *BB) {
+      auto It = FirstRefs.find(BB);
+      return It != FirstRefs.end() && It->second.second;
+    });
   }
 
   // Now that we have a set of blocks where the phi is live-in, recursively add

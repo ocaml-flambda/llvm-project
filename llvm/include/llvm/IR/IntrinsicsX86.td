@@ -24,6 +24,14 @@ let TargetPrefix = "x86" in {
   // Marks the EH registration node created in LLVM IR prior to code generation.
   def int_x86_seh_ehregnode : Intrinsic<[], [llvm_ptr_ty], []>;
 
+  // OxCaml: raise an exception without recording a backtrace. The arguments are
+  // the domain state pointer, the allocation pointer (which the handler
+  // receives), the exception, and the offset of the exception handler field in
+  // the domain state.
+  def int_x86_oxcaml_raise_notrace
+      : Intrinsic<[], [llvm_i64_ty, llvm_i64_ty, llvm_anyptr_ty, llvm_i64_ty],
+                  [IntrNoReturn, Throws, ImmArg<ArgIndex<3>>]>;
+
   // Marks the EH guard slot node created in LLVM IR prior to code generation.
   def int_x86_seh_ehguard : Intrinsic<[], [llvm_ptr_ty], []>;
 }

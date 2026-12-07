@@ -681,7 +681,13 @@ bool X86TargetLowering::CanLowerReturn(
     const Type *RetTy) const {
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, isVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(Outs, RetCC_X86);
+  if (CCInfo.CheckReturn(Outs, RetCC_X86))
+    return true;
+  // Returning through memory would break the OxCaml convention: the frontend
+  // must not return more values than fit in registers.
+  if (CallConv == CallingConv::OxCaml)
+    report_fatal_error("[OxCaml] results do not fit in registers");
+  return false;
 }
 
 const MCPhysReg *X86TargetLowering::getScratchRegisters(CallingConv::ID) const {
@@ -1278,7 +1284,8 @@ static SDValue CreateCopyOfByValArgument(SDValue Src, SDValue Dst,
 static bool canGuaranteeTCO(CallingConv::ID CC) {
   return (CC == CallingConv::Fast || CC == CallingConv::GHC ||
           CC == CallingConv::X86_RegCall || CC == CallingConv::HiPE ||
-          CC == CallingConv::Tail || CC == CallingConv::SwiftTail);
+          CC == CallingConv::Tail || CC == CallingConv::SwiftTail ||
+          CC == CallingConv::OxCaml);
 }
 
 /// Return true if we might ever do TCO for calls with this calling convention.
@@ -1426,6 +1433,10 @@ X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
   if (Subtarget.isTargetWindowsMSVC() && !Subtarget.is64Bit() &&
       ValVT != MVT::f80)
     Alignment = MaybeAlign(4);
+  // The OxCaml convention only aligns the stack to 16 bytes, even for wider
+  // vectors (see CC_X86_64_OxCaml_WideVectorOnStack).
+  if (CallConv == CallingConv::OxCaml)
+    Alignment = commonAlignment(Align(16), VA.getLocMemOffset());
   SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
   SDValue Val = DAG.getLoad(
       ValVT, dl, Chain, FIN,
@@ -1956,7 +1967,8 @@ SDValue X86TargetLowering::LowerMemOpCallTo(SDValue Chain, SDValue StackPtr,
                                             SelectionDAG &DAG,
                                             const CCValAssign &VA,
                                             ISD::ArgFlagsTy Flags,
-                                            bool isByVal) const {
+                                            bool isByVal,
+                                            CallingConv::ID CallConv) const {
   unsigned LocMemOffset = VA.getLocMemOffset();
   SDValue PtrOff = DAG.getIntPtrConstant(LocMemOffset, dl);
   PtrOff = DAG.getNode(ISD::ADD, dl, getPointerTy(DAG.getDataLayout()),
@@ -1968,6 +1980,10 @@ SDValue X86TargetLowering::LowerMemOpCallTo(SDValue Chain, SDValue StackPtr,
   if (Subtarget.isTargetWindowsMSVC() && !Subtarget.is64Bit() &&
       Arg.getSimpleValueType() != MVT::f80)
     Alignment = MaybeAlign(4);
+  // The OxCaml convention only aligns the stack to 16 bytes, even for wider
+  // vectors (see CC_X86_64_OxCaml_WideVectorOnStack).
+  if (CallConv == CallingConv::OxCaml)
+    Alignment = commonAlignment(Align(16), LocMemOffset);
   return DAG.getStore(
       Chain, dl, Arg, PtrOff,
       MachinePointerInfo::getStack(DAG.getMachineFunction(), LocMemOffset),
@@ -2112,6 +2128,16 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (IsMustTail && !isTailCall)
     report_fatal_error("failed to perform tail call elimination on a call "
                        "site marked musttail");
+
+  // OxCaml musttail calls need not have the prototype of their caller, and the
+  // caller of a function pops its arguments: the arguments that a musttail
+  // call passes on the stack replace those of its caller, so they must fit in
+  // their place.
+  if (IsMustTail && CallConv == CallingConv::OxCaml &&
+      CCInfo.getStackSize() > X86Info->getArgumentStackSize())
+    report_fatal_error("[OxCaml] musttail call in '" + MF.getName() +
+                       "' passes more arguments on the stack than its caller "
+                       "received");
 
   assert(!(isVarArg && canGuaranteeTCO(CallConv)) &&
          "Var args not supported with calling convention fastcc, ghc or hipe");
@@ -2287,8 +2313,8 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       if (!StackPtr.getNode())
         StackPtr = DAG.getCopyFromReg(Chain, dl, RegInfo->getStackRegister(),
                                       getPointerTy(DAG.getDataLayout()));
-      MemOpChains.push_back(LowerMemOpCallTo(Chain, StackPtr, Arg,
-                                             dl, DAG, VA, Flags, isByVal));
+      MemOpChains.push_back(LowerMemOpCallTo(Chain, StackPtr, Arg, dl, DAG,
+                                             VA, Flags, isByVal, CallConv));
     }
   }
 

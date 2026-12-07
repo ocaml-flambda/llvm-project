@@ -192,6 +192,26 @@ def EH_RETURN64   : I<0xC3, RawFrm, (outs), (ins GR64:$addr),
 
 }
 
+// OxCaml raise without backtrace: jump to the handler of the innermost trap
+// block, whose address is at the given offset from the domain state pointer.
+// Like a call, it passes the domain state pointer in R14, the allocation
+// pointer in R15 and the exception in RAX, which handlers and the runtime
+// expect there. Expanded in X86ExpandPseudo. It is a call as far as register
+// allocation is concerned, so that values live in the handler are spilled
+// before it.
+let isCall = 1, hasSideEffects = 1, mayLoad = 1, mayStore = 1,
+    isCodeGenOnly = 1, Uses = [RAX, R14, R15, RSP], SchedRW = [WriteSystem] in
+def OXCAML_RAISE_NOTRACE
+    : I<0, Pseudo, (outs), (ins i64imm:$offset),
+        "# OXCAML_RAISE_NOTRACE $offset",
+        [(X86oxcaml_raise_notrace timm:$offset)]>;
+
+// OxCaml: marks a landing pad with the frame index of its trap block. Replaced
+// by the restoration of the stack pointers in X86FrameLowering.
+let hasSideEffects = 1, isCodeGenOnly = 1 in
+def OXCAML_EH_PAD_ENTRY : I<0, Pseudo, (outs), (ins i64imm:$trap),
+                            "# OXCAML_EH_PAD_ENTRY $trap", []>;
+
 let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
     isCodeGenOnly = 1, isReturn = 1, isEHScopeReturn = 1 in {
   def CLEANUPRET : I<0, Pseudo, (outs), (ins), "# CLEANUPRET",

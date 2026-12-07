@@ -347,6 +347,12 @@ static void PrintCallingConv(unsigned cc, raw_ostream &Out) {
   case CallingConv::CXX_FAST_TLS:  Out << "cxx_fast_tlscc"; break;
   case CallingConv::GHC:           Out << "ghccc"; break;
   case CallingConv::Tail:          Out << "tailcc"; break;
+  case CallingConv::OxCaml:        Out << "oxcamlcc"; break;
+  case CallingConv::OxCaml_C_Call: Out << "oxcaml_ccc"; break;
+  case CallingConv::OxCaml_C_Call_StackArgs:
+    Out << "oxcaml_c_stackcc";
+    break;
+  case CallingConv::OxCaml_Alloc:  Out << "oxcaml_alloccc"; break;
   case CallingConv::GRAAL:         Out << "graalcc"; break;
   case CallingConv::CFGuard_Check: Out << "cfguard_checkcc"; break;
   case CallingConv::X86_StdCall:   Out << "x86_stdcallcc"; break;

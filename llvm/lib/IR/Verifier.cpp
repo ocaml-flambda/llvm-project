@@ -97,6 +97,7 @@
 #include "llvm/IR/IntrinsicsARM.h"
 #include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/IntrinsicsWebAssembly.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MemoryModelRelaxationAnnotations.h"
 #include "llvm/IR/Metadata.h"
@@ -4008,9 +4009,12 @@ void Verifier::verifyMustTailCall(CallInst &CI) {
   AttributeList CallerAttrs = F->getAttributes();
   AttributeList CalleeAttrs = CI.getAttributes();
   if (CI.getCallingConv() == CallingConv::SwiftTail ||
-      CI.getCallingConv() == CallingConv::Tail) {
-    StringRef CCName =
-        CI.getCallingConv() == CallingConv::Tail ? "tailcc" : "swifttailcc";
+      CI.getCallingConv() == CallingConv::Tail ||
+      CI.getCallingConv() == CallingConv::OxCaml) {
+    StringRef CCName = CI.getCallingConv() == CallingConv::Tail ? "tailcc"
+                       : CI.getCallingConv() == CallingConv::OxCaml
+                           ? "oxcamlcc"
+                           : "swifttailcc";
 
     // - Only sret, byval, swiftself, and swiftasync ABI-impacting attributes
     //   are allowed in swifttailcc call
@@ -5351,6 +5355,7 @@ void Verifier::visitInstruction(Instruction &I) {
                 F->getIntrinsicID() == Intrinsic::fake_use ||
                 F->getIntrinsicID() == Intrinsic::experimental_gc_statepoint ||
                 F->getIntrinsicID() == Intrinsic::wasm_throw ||
+                F->getIntrinsicID() == Intrinsic::x86_oxcaml_raise_notrace ||
                 F->getIntrinsicID() == Intrinsic::wasm_rethrow ||
                 IsAttachedCallOperand(F, CBI, i),
             "Cannot invoke an intrinsic other than donothing, patchpoint, "
@@ -5930,6 +5935,12 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
         cast<FunctionType>(StatepointCall->getParamElementType(2));
     Check(Call.getType() == TargetFuncType->getReturnType(),
           "gc.result result type does not match wrapped callee", Call);
+    break;
+  }
+  case Intrinsic::experimental_gc_landingpad_value: {
+    auto *LP = dyn_cast<LandingPadInst>(Call.getArgOperand(0));
+    Check(LP && LP->getParent() == Call.getParent(),
+          "gc.landingpad.value must take the landingpad of its block", Call);
     break;
   }
   case Intrinsic::experimental_gc_relocate: {
