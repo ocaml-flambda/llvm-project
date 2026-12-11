@@ -57,26 +57,19 @@ static GCMetadataPrinterRegistry::Add<OxCamlGCMetadataPrinter>
 
 void llvm::linkOxCamlGCPrinter() {}
 
-static std::string camlGlobalSymName(const Module &M, const char *Id) {
-  if (Metadata *ModuleMD = M.getModuleFlag(StringRef("oxcaml_module"))) {
-    if (MDString *Str = dyn_cast<MDString>(ModuleMD)) {
-      StringRef ModuleName = Str->getString();
+// The name of the module's symbol [Id] (e.g. "frametable"), given by the
+// compiler as the module flag "oxcaml_<Id>" (e.g. "camlFoo__frametable").
+static StringRef camlGlobalSymName(const Module &M, StringRef Id) {
+  std::string Flag = ("oxcaml_" + Id).str();
+  if (auto *Str = dyn_cast_or_null<MDString>(M.getModuleFlag(Flag)))
+    return Str->getString();
 
-      std::string SymName;
-      SymName += "caml";
-      SymName += ModuleName;
-      SymName += "__";
-      SymName += Id;
-
-      return SymName;
-    }
-  }
-
-  report_fatal_error("[OxCamlGCPrinter] module name not provided");
+  report_fatal_error("[OxCamlGCPrinter] symbol not provided: module flag " +
+                     Twine(Flag));
 }
 
-static void emitCamlGlobal(const Module &M, MCStreamer &OS, const char *Id) {
-  std::string SymName = camlGlobalSymName(M, Id);
+static void emitCamlGlobal(const Module &M, MCStreamer &OS, StringRef Id) {
+  StringRef SymName = camlGlobalSymName(M, Id);
 
   SmallString<128> TmpStr;
   Mangler::getNameWithPrefix(TmpStr, SymName, M.getDataLayout());

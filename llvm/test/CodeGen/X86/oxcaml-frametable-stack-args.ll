@@ -22,6 +22,10 @@ define oxcamlcc { { i64, i64 }, { i64 } } @stack_args(i64 %ds, i64 %alloc, i64 %
   ret { { i64, i64 }, { i64 } } %r
 }
 
-!0 = !{ i32 1, !"oxcaml_module", !"Foo" }
+!0 = !{ i32 1, !"oxcaml_code_begin", !"camlFoo__code_begin" }
+!100 = !{ i32 1, !"oxcaml_code_end", !"camlFoo__code_end" }
+!101 = !{ i32 1, !"oxcaml_data_begin", !"camlFoo__data_begin" }
+!102 = !{ i32 1, !"oxcaml_data_end", !"camlFoo__data_end" }
+!103 = !{ i32 1, !"oxcaml_frametable", !"camlFoo__frametable" }
 !1 = !{ i32 1, !"oxcaml_short_frametables", i32 1 }
-!llvm.module.flags = !{ !0, !1 }
+!llvm.module.flags = !{ !0, !1, !100, !101, !102, !103 }

@@ -23,5 +23,9 @@ define oxcamlcc { i64, i64 } @f(i64 %ds, i64 %alloc, ptr addrspace(1) %src, ptr 
   ret { i64, i64 } %r
 }
 
-!llvm.module.flags = !{!0}
-!0 = !{i32 1, !"oxcaml_module", !"test"}
+!llvm.module.flags = !{!0, !100, !101, !102, !103}
+!0 = !{i32 1, !"oxcaml_code_begin", !"camltest__code_begin"}
+!100 = !{i32 1, !"oxcaml_code_end", !"camltest__code_end"}
+!101 = !{i32 1, !"oxcaml_data_begin", !"camltest__data_begin"}
+!102 = !{i32 1, !"oxcaml_data_end", !"camltest__data_end"}
+!103 = !{i32 1, !"oxcaml_frametable", !"camltest__frametable"}
