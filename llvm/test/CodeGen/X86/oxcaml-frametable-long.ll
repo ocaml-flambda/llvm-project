@@ -1,6 +1,6 @@
 ; RUN: opt -passes=rewrite-statepoints-for-gc -S < %s | llc -mtriple=x86_64-unknown-linux-gnu | FileCheck %s
-; RUN: sed 's/!{ !0, !1 }/!{ !0, !1, !2 }/' %s | opt -passes=rewrite-statepoints-for-gc -S | llc -mtriple=x86_64-unknown-linux-gnu | FileCheck %s --check-prefix=THRESHOLD
-; RUN: sed 's/!{ !0, !1 }/!{ !0, !1, !3 }/' %s | opt -passes=rewrite-statepoints-for-gc -S | not --crash llc -mtriple=x86_64-unknown-linux-gnu 2>&1 | FileCheck %s --check-prefix=NOLONG
+; RUN: sed 's/, !103 }/, !103, !2 }/' %s | opt -passes=rewrite-statepoints-for-gc -S | llc -mtriple=x86_64-unknown-linux-gnu | FileCheck %s --check-prefix=THRESHOLD
+; RUN: sed 's/, !103 }/, !103, !3 }/' %s | opt -passes=rewrite-statepoints-for-gc -S | not --crash llc -mtriple=x86_64-unknown-linux-gnu 2>&1 | FileCheck %s --check-prefix=NOLONG
 
 ; Descriptors whose frame data, live count or a live offset reaches 0x7FFF (or
 ; the threshold the module sets) use the long format: the marker 0x7FFF and
@@ -85,10 +85,14 @@ define oxcamlcc { { i64, i64 }, { ptr addrspace(1) } } @alloc(i64 %ds, i64 %allo
   ret { { i64, i64 }, { ptr addrspace(1) } } %ret
 }
 
-!0 = !{ i32 1, !"oxcaml_module", !"Foo" }
+!0 = !{ i32 1, !"oxcaml_code_begin", !"camlFoo__code_begin" }
+!100 = !{ i32 1, !"oxcaml_code_end", !"camlFoo__code_end" }
+!101 = !{ i32 1, !"oxcaml_data_begin", !"camlFoo__data_begin" }
+!102 = !{ i32 1, !"oxcaml_data_end", !"camlFoo__data_end" }
+!103 = !{ i32 1, !"oxcaml_frametable", !"camlFoo__frametable" }
 !1 = !{ i32 1, !"oxcaml_short_frametables", i32 1 }
 !2 = !{ i32 1, !"oxcaml_long_frames_threshold", i32 16 }
 !3 = !{ i32 1, !"oxcaml_no_long_frames", i32 1 }
-!llvm.module.flags = !{ !0, !1 }
+!llvm.module.flags = !{ !0, !1, !100, !101, !102, !103 }
 !oxcaml.frame_info = !{ !4 }
 !4 = !{ i64 1, i64 3 }
