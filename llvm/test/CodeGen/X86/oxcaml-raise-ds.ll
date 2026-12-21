@@ -20,7 +20,8 @@ define oxcamlcc { i64, i64 } @raise_ds(i64 %ds, i64 %young, i64 %a) personality 
 ; CHECK-NOT:     , %r14
 ; CHECK:         movq 16(%r14), %rsp
 ; CHECK-NEXT:    popq 16(%r14)
-; CHECK-NEXT:    retq
+; CHECK-NEXT:    popq %r11
+; CHECK-NEXT:    jmpq *%r11
 entry:
   %trap = alloca [2 x i64]
   %handler = inttoptr i64 %ds to ptr
