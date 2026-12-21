@@ -579,6 +579,11 @@ public:
                       << MI.getParent()->getName() << " : process statepoint "
                       << MI);
     CallingConv::ID CC = SO.getCallingConv();
+    // OxCaml: [caml_call_gc] saves every register where the collector finds and
+    // updates them (see the frametable printer), so GC pointers can stay in the
+    // registers that the OxCaml_Alloc convention preserves.
+    if (CC == CallingConv::OxCaml_Alloc)
+      AllowGCPtrInCSR = true;
     const uint32_t *Mask = TRI.getCallPreservedMask(MF, CC);
     StatepointState SS(MI, Mask, CacheFI, AllowGCPtrInCSR);
     CacheFI.reset(SS.getEHPad());
