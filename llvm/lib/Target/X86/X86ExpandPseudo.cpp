@@ -374,10 +374,7 @@ bool X86ExpandPseudo::expandMI(MachineBasicBlock &MBB,
     return true;
   }
   case X86::OXCAML_RAISE_NOTRACE: {
-    // rsp := ds.exn_handler; pop ds.exn_handler; pop r11; jmp *r11, with ds in
-    // R14. Like the native backend, this jumps to the handler rather than
-    // returning to it: a return here is never predicted, and unbalances the
-    // return address predictor for the returns after it.
+    // rsp := ds.exn_handler; pop ds.exn_handler; pop r11; jmp *r11, with ds in R14.
     Register DS = X86::R14;
     int64_t Offset = MBBI->getOperand(0).getImm();
     addRegOffset(BuildMI(MBB, MBBI, DL, TII->get(X86::MOV64rm), X86::RSP), DS,
