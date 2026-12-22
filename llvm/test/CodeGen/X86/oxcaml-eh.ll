@@ -207,7 +207,8 @@ define oxcamlcc { i64, i64 } @raise(i64 %ds, i64 %young, ptr addrspace(1) %exn) 
 ; CHECK:       # %bb.0:
 ; CHECK-NEXT:    movq 16(%r14), %rsp
 ; CHECK-NEXT:    popq 16(%r14)
-; CHECK-NEXT:    retq
+; CHECK-NEXT:    popq %r11
+; CHECK-NEXT:    jmpq *%r11
   call void @llvm.x86.oxcaml.raise.notrace.p1(i64 %ds, i64 %young, ptr addrspace(1) %exn, i64 16)
   unreachable
 }
@@ -224,7 +225,8 @@ define oxcamlcc { i64, i64 } @raise_local(i64 %ds, i64 %young, ptr addrspace(1) 
 ; CHECK-NEXT:    movq %rcx, -8(%rsp)
 ; CHECK-NEXT:    movq 16(%r14), %rsp
 ; CHECK-NEXT:    popq 16(%r14)
-; CHECK-NEXT:    retq
+; CHECK-NEXT:    popq %r11
+; CHECK-NEXT:    jmpq *%r11
 ; CHECK-NEXT:  .LBB4_1: # %normal
 ; CHECK-NEXT:  .LBB4_2: # Block address taken
 ; CHECK-NEXT:    # %pad

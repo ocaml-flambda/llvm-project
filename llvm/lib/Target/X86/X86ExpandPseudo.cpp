@@ -374,7 +374,7 @@ bool X86ExpandPseudo::expandMI(MachineBasicBlock &MBB,
     return true;
   }
   case X86::OXCAML_RAISE_NOTRACE: {
-    // rsp := ds.exn_handler; pop ds.exn_handler; ret, with ds in R14
+    // rsp := ds.exn_handler; pop ds.exn_handler; pop r11; jmp *r11, with ds in R14.
     Register DS = X86::R14;
     int64_t Offset = MBBI->getOperand(0).getImm();
     addRegOffset(BuildMI(MBB, MBBI, DL, TII->get(X86::MOV64rm), X86::RSP), DS,
@@ -382,10 +382,12 @@ bool X86ExpandPseudo::expandMI(MachineBasicBlock &MBB,
     addRegOffset(BuildMI(MBB, MBBI, DL, TII->get(X86::POP64rmm)), DS, false,
                  Offset);
     // The handler receives the exception in RAX and the runtime registers in
-    // R14 and R15: keep the pseudo's implicit uses of them on the return, so
+    // R14 and R15: keep the pseudo's implicit uses of them on the jump, so
     // that later passes (e.g. the post-RA scheduler) keep them live.
-    MachineInstr &Ret = *BuildMI(MBB, MBBI, DL, TII->get(X86::RET64));
-    Ret.copyImplicitOps(*MBB.getParent(), *MBBI);
+    BuildMI(MBB, MBBI, DL, TII->get(X86::POP64r), X86::R11);
+    MachineInstr &Jmp =
+        *BuildMI(MBB, MBBI, DL, TII->get(X86::JMP64r)).addReg(X86::R11);
+    Jmp.copyImplicitOps(*MBB.getParent(), *MBBI);
     MBB.erase(MBBI);
     return true;
   }

@@ -19,6 +19,7 @@
 #include "llvm/CodeGen/GCMetadataPrinter.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/IR/BuiltinGCs.h"
+#include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -208,19 +209,38 @@ static uint64_t getIntModuleFlag(const Module &M, StringRef Name,
 static const unsigned DwarfRBP = 6;
 static const unsigned DwarfRSP = 7;
 
-// Live GC pointers are encoded as their offset from the stack pointer at the
-// call. Only stack slots are supported: the GC strategy makes every GC pointer
-// live across a call spill to the stack, and registers would only be valid
-// for calls that save them all (like [caml_call_gc]). A location can hold
-// several GC pointers (e.g. a vector of them, created by the SLP vectorizer),
-// each of which is a root.
+// Live GC pointers in stack slots are encoded as their offset from the stack
+// pointer at the call. A slot can hold several GC pointers (e.g. a vector of
+// them, created by the SLP vectorizer), each of which is a root.
+//
+// Live GC pointers in registers are encoded as [(index << 1) | 1], like those
+// of the native backend. [index] is the position of the register in the
+// [gc_regs] bucket (see SAVE_ALL_REGS in the runtime's amd64.S). Only
+// [caml_call_gc] saves the registers there, so they are only accepted when
+// [RegistersAreSaved]. At other calls, the GC strategy makes every live GC
+// pointer spill to the stack.
 static void addLiveOffsets(const StackMaps::Location &Loc, uint64_t FrameSize,
-                           unsigned PtrSize, SetVector<uint32_t> &LiveOfs) {
+                           unsigned PtrSize, bool RegistersAreSaved,
+                           SetVector<uint32_t> &LiveOfs) {
   // Instruction selection can fold GC pointers to constants (e.g. tagged
   // integers), which are not in the heap and never move.
   if (Loc.Type == StackMaps::Location::Constant ||
       Loc.Type == StackMaps::Location::ConstantIndex)
     return;
+  if (Loc.Type == StackMaps::Location::Register && RegistersAreSaved) {
+    // Indexed by DWARF register number. RSP, R14 and R15 are not saved.
+    static const int GcRegsIndex[16] = {/*rax*/ 0,  /*rdx*/ 4,  /*rcx*/ 5,
+                                        /*rbx*/ 1,  /*rsi*/ 3,  /*rdi*/ 2,
+                                        /*rbp*/ 12, /*rsp*/ -1, /*r8*/ 6,
+                                        /*r9*/ 7,   /*r10*/ 10, /*r11*/ 11,
+                                        /*r12*/ 8,  /*r13*/ 9,  /*r14*/ -1,
+                                        /*r15*/ -1};
+    if (Loc.Size != PtrSize || Loc.Reg >= 16 || GcRegsIndex[Loc.Reg] < 0)
+      report_fatal_error("[OxCamlGCPrinter] GC pointer in DWARF register " +
+                         Twine(Loc.Reg));
+    LiveOfs.insert((GcRegsIndex[Loc.Reg] << 1) | 1);
+    return;
+  }
   if (Loc.Type != StackMaps::Location::Indirect)
     report_fatal_error("[OxCamlGCPrinter] GC pointer not in a stack slot");
   if (Loc.Size == 0 || Loc.Size % PtrSize != 0)
@@ -318,8 +338,12 @@ bool OxCamlGCMetadataPrinter::emitStackMaps(StackMaps &SM, AsmPrinter &AP) {
       // (base, derived) pairs. The GC strategy guarantees that base and derived
       // are the same, and that there are no GC allocas.
       const auto &Locs = CSI.Locations;
-      if (Locs.size() < 3 || Locs[2].Type != StackMaps::Location::Constant)
+      if (Locs.size() < 3 || Locs[0].Type != StackMaps::Location::Constant ||
+          Locs[2].Type != StackMaps::Location::Constant)
         report_fatal_error("[OxCamlGCPrinter] unexpected statepoint record");
+      // FixupStatepointCallerSaved leaves GC pointers in registers across
+      // calls with this convention, which only [caml_call_gc] has.
+      bool RegistersAreSaved = Locs[0].Offset == CallingConv::OxCaml_Alloc;
       size_t FirstGCPtr = 3 + Locs[2].Offset;
       if (FirstGCPtr > Locs.size() || (Locs.size() - FirstGCPtr) % 2 != 0)
         report_fatal_error("[OxCamlGCPrinter] unexpected statepoint record");
@@ -329,7 +353,7 @@ bool OxCamlGCMetadataPrinter::emitStackMaps(StackMaps &SM, AsmPrinter &AP) {
         if (Base.Type != Derived.Type || Base.Reg != Derived.Reg ||
             Base.Offset != Derived.Offset)
           report_fatal_error("[OxCamlGCPrinter] derived pointer at statepoint");
-        addLiveOffsets(Base, FrameSize, PtrSize, LiveOfs);
+        addLiveOffsets(Base, FrameSize, PtrSize, RegistersAreSaved, LiveOfs);
       }
       if (!CSI.LiveOuts.empty())
         report_fatal_error("[OxCamlGCPrinter] unexpected live-out registers");

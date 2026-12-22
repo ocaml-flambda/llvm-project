@@ -1,10 +1,10 @@
 ; RUN: llc -mcpu=znver4 -stop-after=x86-pseudo < %s | FileCheck %s
 ; The expansion of OXCAML_RAISE_NOTRACE (before post-RA scheduling) must keep
-; the pseudo's uses of RAX (the exception), R14 and R15 on the RET64. Without
+; the pseudo's uses of RAX (the exception), R14 and R15 on the jump. Without
 ; them, the post-RA scheduler's anti-dependence breaking (on by default for
 ; CPUs whose model sets PostRAScheduler, e.g. -mcpu=znver*) treats RAX as dead
 ; after the exception is computed and reuses it, so handlers get garbage.
-; CHECK: RET64 {{.*}}implicit $rax
+; CHECK: JMP64r $r11, {{.*}}implicit $rax
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128-ni:1"
 target triple = "x86_64-unknown-linux-gnu"
 
